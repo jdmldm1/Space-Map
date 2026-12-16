@@ -56,6 +56,8 @@ struct Options {
     bool passAlerts = false, osNotify = true;
     int missionTrails = 0;  // 0 = short tails around each spacecraft, 1 = full paths, 2 = selected only
     std::string aisNmea, aisKey;  // aisKey: the aisstream.io API key
+    std::string overlays;         // comma separated keys of the extra overlays that are switched on (see overlays.hpp)
+    float ovOpacity = 0.8f;
     std::string radarNote;
 
     void reset() { *this = Options(); }
@@ -81,8 +83,10 @@ struct Options {
         if (kv.count("satCats")) { const std::string& sc = kv["satCats"]; for (int i = 0; i < 6 && i < (int)sc.size(); ++i) satCat[i] = sc[i] != '0'; }
         if (kv.count("ais_nmea")) aisNmea = kv["ais_nmea"];
         if (kv.count("aisstream_key")) aisKey = kv["aisstream_key"];
+        if (kv.count("overlays")) overlays = kv["overlays"];
+        F("ovOpacity", ovOpacity);
         missionTrails = std::clamp(missionTrails, 0, 2); passHours = std::clamp(passHours, 0, 2); passMinEl = std::clamp(passMinEl, 0, 3); alertLead = std::clamp(alertLead, 0, 2); units = std::clamp(units, 0, 2); baseMap = std::clamp(baseMap, 0, 3); acMinAlt = std::clamp(acMinAlt, 0, 3); milFilter = std::clamp(milFilter, 0, 2); satCategory = std::clamp(satCategory, 0, 6);
-        markerScale = std::clamp(markerScale, 0.5f, 2.5f); starBright = std::clamp(starBright, 0.4f, 2.0f); radarOpacity = std::clamp(radarOpacity, 0.2f, 1.0f);
+        markerScale = std::clamp(markerScale, 0.5f, 2.5f); starBright = std::clamp(starBright, 0.4f, 2.0f); radarOpacity = std::clamp(radarOpacity, 0.2f, 1.0f); ovOpacity = std::clamp(ovOpacity, 0.2f, 1.0f);
     }
     void save() const {
         std::ofstream f(path());

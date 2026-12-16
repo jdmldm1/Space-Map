@@ -85,6 +85,7 @@ A spiral galaxy with the Sun at its true position and 17,000 real stars, zoomabl
 ## Features
 
 - City names on the globe and map, thinning out as you zoom out; zooming the globe all the way in hands over to the street-level map, and zooming the map all the way out returns to the globe
+- Extra overlays from the **Overlays** panel (`;`), on the map and the globe: country borders, state lines and time zones; airports and live airport weather (METAR flight categories for the area in view); aviation SIGMETs; US severe-weather warning polygons; NOAA ocean buoys with wave height and wind; active tropical cyclones; GDACS disaster alerts; NASA fireballs; submarine cables; ports; and observatories, spaceports and ground stations. On the map there are also sea-surface-temperature, smoke / dust (aerosol), OpenSeaMap seamark and railway imagery layers. Hover any marker or line for details. Choices are remembered
 - Satellite tracking with SGP4 orbit propagation, orbit lines, ground tracks, sunlit/shadow status and visible-pass prediction from your own location
 - Satellite constellation filter plus per-group toggles in the Layers panel (Space Stations & crewed, Starlink, GNSS/Navigation, Weather & Earth observation, Comms, Geostationary)
 - 3D models for the selected satellite, including the ISS, Tiangong, Hubble, JWST, Soyuz, cargo craft, Starlink, Iridium, GPS, weather and geostationary satellites, rocket bodies and debris
@@ -133,6 +134,7 @@ Drag to rotate, pan or look around; wheel to zoom; click an object for details; 
 | `A` `B` `D` `K` `Z` `X` `I` | Map layers: aircraft, ships, radar, clouds, wind, weather, city names |
 | `[` | Aircraft and ships: all / civilian / military |
 | `'`, hold Shift | Tactical map view; measure range and bearing while tactical |
+| `;` | Overlays panel: borders, airports, weather, buoys, cables, imagery |
 | `F3` `F4` `F5` `F6` `F7` | Earthquakes, wildfires / volcanoes / storms, aurora and space weather, launches, decay watch |
 | `V` | Spacecraft mission list |
 | `\` `F8` | Favourite the selected satellite, pass alerts on / off |
@@ -165,7 +167,19 @@ Satellite elements: CelesTrak. Stars: HYG database. Constellations: Stellarium. 
 
 Eclipse times come from the app's own Sun and Moon model and match published times to within minutes for recent eclipses. Aircraft and ship history is recorded locally while those layers are on, kept for three hours and saved in the data folder (`history_*.bin`).
 
+Overlays: NASA GIBS, OpenSeaMap, OpenRailwayMap, NOAA NDBC / NWS / NHC / Aviation Weather Center, GDACS, NASA/JPL CNEOS, TeleGeography (submarine cables) and Natural Earth (bundled). None needs a key.
+
 Layers fetch data only while switched on, and only for the area in view.
+
+### Overlay data and tests
+
+Borders, time zones, airports and ports in `assets/overlays/` come from Natural Earth; rebuild them with `python3 scripts/gen_overlays.py`. The overlay parsers are checked against captured feed samples:
+
+```bash
+scripts/overlay_samples.sh samples            # capture one sample of each live feed
+cmake -S . -B build -DSPACEMAP_SAMPLES=$PWD/samples
+cmake --build build --target overlay_parsers && ctest --test-dir build
+```
 
 ### Updating spacecraft data
 

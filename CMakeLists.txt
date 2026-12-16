@@ -85,3 +85,12 @@ if(UNIX AND NOT APPLE)
   set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 endif()
 include(CPack)
+
+# Parser tests:  cmake --build build --target overlay_parsers && ctest --test-dir build
+# They read captured samples, so point SPACEMAP_SAMPLES at a directory made by scripts/overlay_samples.sh.
+add_executable(overlay_parsers EXCLUDE_FROM_ALL tests/overlay_parsers.cpp)
+target_include_directories(overlay_parsers PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(overlay_parsers PRIVATE raylib Threads::Threads)
+enable_testing()
+set(SPACEMAP_SAMPLES "" CACHE PATH "Directory with captured overlay feed samples")
+add_test(NAME overlay_parsers COMMAND overlay_parsers ${SPACEMAP_SAMPLES} WORKING_DIRECTORY ${CMAKE_BINARY_DIR})

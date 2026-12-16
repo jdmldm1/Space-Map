@@ -28,6 +28,7 @@
 #include "eclipses.hpp"
 #include "galaxy.hpp"
 #include "hazards.hpp"
+#include "overlays.hpp"
 #include "history.hpp"
 #include "icons.hpp"
 #include "launches.hpp"
@@ -186,6 +187,16 @@ int main(int argc, char** argv) {
     InfoCard routeCard;  // the selected aircraft's route, when it plausibly fits; drawn as a line on the map
     bool routeShown = false, routeForced = false;  // routeForced: only the dev scenarios set it
     hazards.start();
+    // Extra overlays (overlays.hpp): switched on from the Overlays panel, remembered in spacemap.cfg.
+    ov::OverlayFeed ovFeed(appDir);
+    ovFeed.start();
+    bool ovOn[ov::COUNT] = {};
+    std::shared_ptr<const ov::Data> ovData[ov::COUNT];
+    unsigned ovVer[ov::COUNT];
+    int ovTileLayer[ov::COUNT], ovTileMax[ov::COUNT];
+    for (int i = 0; i < ov::COUNT; ++i) { ovVer[i] = ~0u; ovTileLayer[i] = -1; ovTileMax[i] = 7; }
+    bool overlaysOpen = false;
+    float overlaysX = 8.0f;
     LaunchFeed launchFeed(appDir + "launch_tmp.json");
     launchFeed.start();
     bool quakesOn = false, eventsOn = false, auroraOn = false, launchesOn = false, decayOn = false;
@@ -212,6 +223,16 @@ int main(int argc, char** argv) {
     int modisLayer = -1, irLayer = -1;
     std::string irKey;
     double layerCheck = -1000;
+    auto setOverlay = [&](ov::Id id, bool on) {
+        ovOn[id] = on; ovFeed.setEnabled(id, on); layerCheck = -1000;
+        std::string list;
+        for (int i = 0; i < ov::COUNT; ++i) if (ovOn[i]) list += (list.empty() ? "" : ",") + std::string(ov::defs()[i].key);
+        opts.overlays = list; opts.save();
+    };
+    for (int i = 0; i < ov::COUNT; ++i) {  // restore what was on last time
+        const std::string key = std::string(",") + ov::defs()[i].key + ",", all = "," + opts.overlays + ",";
+        if (all.find(key) != std::string::npos) { ovOn[i] = true; ovFeed.setEnabled((ov::Id)i, true); }
+    }
     bool settingsOpen = false, helpOpen = false, layersOpen = false, presetsOpen = false;
     bool tourActive = false;
     double tourTimer = 0.0;
@@ -1189,6 +1210,34 @@ int main(int argc, char** argv) {
                 });
                 shotT(29.5, "h4_aurora_decay");
             }
+            if (scenario == "overlays") {  // the extra overlays (overlays.hpp), over the US east coast, Europe and the globe
+                auto look = [&](double lat, double lon, double zoom) {
+                    setMode(Mode::Map); mapWidthPx = screenWidth * zoom; mapCentreU = (lon + 180.0) / 360.0;
+                    const double sn = std::sin(lat * DEG); mapCentreV = 0.5 - std::log((1 + sn) / (1 - sn)) / (4 * PI_D);
+                };
+                atT(0.3, [&, look]() {
+                    opts.showHints = false; adsb.setEnabled(false); shipsOn = false; ais.setEnabled(false); look(38.0, -76.0, 9.0);
+                    for (ov::Id id : { ov::BORDERS, ov::STATES, ov::AIRPORTS, ov::METAR, ov::NWS, ov::BUOYS, ov::SIGMET, ov::SST }) setOverlay(id, true);
+                });
+                shotT(16.0, "o1_map_us");
+                atT(16.5, [&, look]() {
+                    for (ov::Id id : { ov::STATES, ov::AIRPORTS, ov::METAR, ov::NWS, ov::SST }) setOverlay(id, false);
+                    for (ov::Id id : { ov::PORTS, ov::SEAMARKS, ov::RAIL, ov::SITES, ov::CABLES, ov::AOD }) setOverlay(id, true);
+                    look(50.0, 5.0, 7.0);
+                });
+                shotT(27.0, "o2_map_europe");
+                atT(27.5, [&]() {
+                    for (ov::Id id : { ov::PORTS, ov::SEAMARKS, ov::RAIL, ov::SIGMET, ov::BUOYS, ov::AOD }) setOverlay(id, false);
+                    for (ov::Id id : { ov::TIMEZONES, ov::GDACS, ov::FIREBALLS, ov::NHC }) setOverlay(id, true);
+                    setMode(Mode::Globe); distGoal = dist = 22.0f; faceGlobeTowards(20.0, 20.0);
+                });
+                shotT(34.0, "o3_globe");
+                atT(34.5, [&]() { for (int i = 0; i < ov::COUNT; ++i) setOverlay((ov::Id)i, false); overlaysOpen = true; setMode(Mode::Map); });
+                shotT(36.0, "o4_panel");
+                atT(36.2, [&]() { for (int i = 0; i < ov::COUNT; ++i) setOverlay((ov::Id)i, true); });
+                shotT(38.5, "o5_panel_all");
+                atT(39.0, [&]() { for (int i = 0; i < ov::COUNT; ++i) setOverlay((ov::Id)i, false); });
+            }
             if (scenario == "starship") {
                 at(5, [&]() { opts.showHints = false; opts.satLEO = opts.satMEO = opts.satGEO = opts.satHEO = false; setMode(Mode::Globe); selectMission(idx("starship"), false);
                               simTime = missions[idx("starship")].launch + 1500.0; paused = true; distGoal = dist = 30.0f; faceGlobeTowards(0.0, -10.0); });
@@ -1342,7 +1391,7 @@ int main(int argc, char** argv) {
             if (IsKeyPressed(KEY_ESCAPE)) {
                 if (tourActive) tourActive = false;
                 else if (follow || followBody || followGal) follow = followBody = followGal = false;
-                else if (helpOpen || settingsOpen || layersOpen || missionsOpen || eclipsesOpen || presetsOpen) { helpOpen = settingsOpen = layersOpen = missionsOpen = eclipsesOpen = presetsOpen = false; }
+                else if (helpOpen || settingsOpen || layersOpen || overlaysOpen || missionsOpen || eclipsesOpen || presetsOpen) { helpOpen = settingsOpen = layersOpen = overlaysOpen = missionsOpen = eclipsesOpen = presetsOpen = false; }
                 else if (selected >= 0 || selBody >= 0 || selGal >= 0 || selMission >= 0 || !selectedAc.empty() || selectedShip) { selected = selBody = selGal = selMission = -1; selectedAc.clear(); selectedShip = 0; }
                 else return true;
             }
@@ -1387,6 +1436,7 @@ int main(int argc, char** argv) {
             if (IsKeyPressed(KEY_F7)) { decayOn = !decayOn; if (decayOn) needGlobeOrMap(); }
             if (IsKeyPressed(KEY_APOSTROPHE)) setTactical(!opts.tactical);
             if (IsKeyPressed(KEY_LEFT_BRACKET)) { opts.milFilter = (opts.milFilter + 1) % 3; pushBanner(opts.milFilter == 0 ? "Showing all aircraft and ships" : opts.milFilter == 1 ? "Showing civilian aircraft and ships only" : "Showing military aircraft and ships only", Color{ 255, 150, 80, 255 }); }
+            if (IsKeyPressed(KEY_SEMICOLON)) { overlaysOpen = !overlaysOpen; if (overlaysOpen) layersOpen = settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = false; }
             if (IsKeyPressed(KEY_V)) { missionsOpen = !missionsOpen; if (missionsOpen) layersOpen = settingsOpen = eclipsesOpen = false; }
             if (IsKeyPressed(KEY_F9)) { eclipsesOpen = !eclipsesOpen; if (eclipsesOpen) layersOpen = settingsOpen = missionsOpen = false; }
             if (IsKeyPressed(KEY_F8)) { opts.passAlerts = !opts.passAlerts; pushBanner(opts.passAlerts ? (station.set ? "Pass alerts on" : "Pass alerts on - right-click to set your ground station") : "Pass alerts off", { 90, 200, 120, 255 }); }
@@ -2106,7 +2156,9 @@ int main(int argc, char** argv) {
         const double unixNow = nowUnix();
         double cLat, cLon;
         screenToLatLon(screenWidth * 0.5, screenHeight * 0.5, cLat, cLon);
-        if (!tilesStarted && (opts.baseMap != 0 || opts.radarOn || opts.cloudsOn)) { tiles.start(2); tilesStarted = true; }  // OSM policy: at most 2 connections
+        bool ovTilesOn = false;
+        for (int i = 0; i < ov::COUNT; ++i) ovTilesOn = ovTilesOn || (ovOn[i] && ov::defs()[i].kind == ov::Tile);
+        if (!tilesStarted && (opts.baseMap != 0 || opts.radarOn || opts.cloudsOn || ovTilesOn)) { tiles.start(2); tilesStarted = true; }  // OSM policy: at most 2 connections
         if (steadyNow - layerCheck > 20.0) {
             layerCheck = steadyNow;
             const std::string d = formatTime(unixNow - 86400.0, "%Y-%m-%d");
@@ -2114,6 +2166,10 @@ int main(int argc, char** argv) {
             const char* satId = (cLon >= 70 || cLon < -165) ? "Himawari_AHI_Band13_Clean_Infrared" : cLon < -112 ? "GOES-West_ABI_Band13_Clean_Infrared" : "GOES-East_ABI_Band13_Clean_Infrared";
             irLayer = tiles.addLayer(std::string("ir/") + satId + "/" + gibsTimeSlot(unixNow, 40, true),
                                      std::string("https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/") + satId + "/default/" + gibsTimeSlot(unixNow, 40, false) + "/GoogleMapsCompatible_Level6/{z}/{y}/{x}.png", ".png");
+            for (int i = 0; i < ov::COUNT; ++i) {
+                ov::TileSource ts;
+                if (ovOn[i] && ov::defs()[i].kind == ov::Tile && ov::tileSource((ov::Id)i, unixNow, ts)) { ovTileLayer[i] = tiles.addLayer(ts.subdir, ts.url, ts.ext); ovTileMax[i] = ts.maxZoom; }
+            }
         }
         if (radarFeed.version() != radarVer) {
             radarVer = radarFeed.version();
@@ -2160,6 +2216,8 @@ int main(int argc, char** argv) {
 
         if (opts.baseMap == 3) drawTiles(modisLayer, 9, Clamp((float)((zoomF - 1.05) / 0.8), 0.0f, 1.0f), 0, true);
         else if (opts.baseMap == 1 || opts.baseMap == 2) drawTiles(osmLayer, 19, Clamp((float)((zoomF - 1.6) / 1.6), 0.0f, 1.0f), opts.baseMap == 1 ? 1 : 0, true);
+        for (int i = 0; i < ov::COUNT; ++i)  // extra imagery overlays sit under the clouds and radar
+            if (ovOn[i] && ov::defs()[i].kind == ov::Tile) drawTiles(ovTileLayer[i], ovTileMax[i], i == ov::SEAMARKS ? std::min(1.0f, opts.ovOpacity + 0.2f) : i == ov::RAIL ? opts.ovOpacity * 0.7f : opts.ovOpacity, 0, true);
         if (opts.cloudsOn) drawTiles(irLayer, 6, 0.62f, 0, true);
         if (opts.radarOn && !radarLayers.empty()) {
 
@@ -2844,6 +2902,47 @@ int main(int argc, char** argv) {
         if (!hazardTip.empty() && ui.tip.empty()) { ui.tip = hazardTip; ui.tipAt = mouse; }
     };
 
+    // Extra overlays: borders, airports, weather warnings, buoys, cables ... (overlays.hpp). Tile overlays are drawn with the map.
+    auto drawExtraOverlays = [&]() {
+        if (mode != Mode::Globe && mode != Mode::Map) return;
+        bool any = false;
+        for (int i = 0; i < ov::COUNT; ++i) {
+            if (!ovOn[i] || ov::defs()[i].kind == ov::Tile) continue;
+            any = true;
+            if (ovFeed.version((ov::Id)i) != ovVer[i]) { ovVer[i] = ovFeed.version((ov::Id)i); ovData[i] = ovFeed.data((ov::Id)i); }
+        }
+        if (mode == Mode::Map && ovOn[ov::METAR]) {  // the METAR feed follows the area on screen
+            double la0, lo0, la1, lo1;
+            screenToLatLon(0, toolbarHeight, la1, lo0); screenToLatLon(screenWidth, screenHeight, la0, lo1);
+            if (lo1 > lo0 && la1 > la0) ovFeed.setView(la0, lo0, la1, lo1); else ovFeed.setView(0, 0, 0, 0);
+        }
+        if (!any) return;
+        ov::View v;
+        v.map = mode == Mode::Map; v.sw = screenWidth; v.sh = screenHeight; v.top = toolbarHeight;
+        v.cu = mapCentreU; v.cv = mapCentreV; v.mapW = mapWidthPx;
+        if (v.map) v.pxPerDeg = (float)(mapWidthPx / 360.0);
+        else v.pxPerDeg = (float)(screenHeight * 0.5 / (std::max(0.5f, dist - earthR) * 0.414)) * earthR * 0.01745f * 0.9f;
+        v.mouse = mouse; v.hoverOk = !ui.overUi; v.labels = showLabels; v.opacity = opts.ovOpacity;
+        const float R = earthR * 1.002f, camR2 = earthR * earthR;
+        const Vector3 camPos = cam.position;
+        const Vector3 camLocal = Vector3Transform(camPos, MatrixInvert(earthModel.transform));  // the camera in the globe's own frame: hidden points are rejected before any matrix work
+        const float hideBelow = camR2 / R;
+        auto proj = [&](const ov::Geo& g, Vector2& out) -> bool {
+            if (v.map) {
+                double du = g.u - mapCentreU; du -= std::floor(du + 0.5);
+                out = { (float)(screenWidth * 0.5 + du * mapWidthPx), (float)(screenHeight * 0.5 + (g.v - mapCentreV) * mapWidthPx) };
+                return true;
+            }
+            if (g.x * camLocal.x + g.y * camLocal.y + g.z * camLocal.z < hideBelow) return false;
+            out = projectToScreen(Vector3Transform(Vector3{ g.x * R, g.y * R, g.z * R }, earthModel.transform));
+            return true;
+        };
+        ov::Hover hov;
+        static const ov::Id order[] = { ov::TIMEZONES, ov::STATES, ov::BORDERS, ov::CABLES, ov::SIGMET, ov::NWS, ov::PORTS, ov::AIRPORTS, ov::BUOYS, ov::METAR, ov::SITES, ov::GDACS, ov::FIREBALLS, ov::NHC };
+        for (ov::Id id : order) if (ovOn[id] && ovData[id]) ov::drawOverlay(id, *ovData[id], v, proj, hov);
+        if (!hov.text.empty() && ui.tip.empty()) { ui.tip = hov.text; ui.tipAt = mouse; }
+    };
+
     // Left-hand cards: space weather, launches and decay watch.
     auto drawLiveCards = [&]() {
         if (mode != Mode::Globe && mode != Mode::Map) return;
@@ -3323,7 +3422,9 @@ int main(int argc, char** argv) {
         if (addLeftToolbarButton("Milky Way", mode == Mode::Galaxy, "The galaxy and nearby stars  (W)")) setMode(Mode::Galaxy);
         bx += 10.0f;
         layersX = bx;
-        if (addLeftToolbarButton("Layers", layersOpen, "Overlays, base map and filters")) { layersOpen = !layersOpen; if (layersOpen) settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = false; }
+        if (addLeftToolbarButton("Layers", layersOpen, "Live layers, base map and filters")) { layersOpen = !layersOpen; if (layersOpen) settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = overlaysOpen = false; }
+        overlaysX = bx;
+        if (addLeftToolbarButton("Overlays", overlaysOpen, "Borders, airports, weather warnings, buoys, cables, imagery  (;)")) { overlaysOpen = !overlaysOpen; if (overlaysOpen) layersOpen = settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = false; }
         presetsX = bx;
         if (addLeftToolbarButton("Presets", presetsOpen, "Highlights & tour  (F10)")) { presetsOpen = !presetsOpen; if (presetsOpen) layersOpen = settingsOpen = missionsOpen = eclipsesOpen = false; }
         if (addLeftToolbarButton("Labels", showLabels, "Labels  (L)")) showLabels = !showLabels;
@@ -3415,6 +3516,43 @@ int main(int argc, char** argv) {
         }
 
 
+    };
+
+    auto drawOverlaysPopup = [&]() {
+        if (layersOpen || settingsOpen || missionsOpen || presetsOpen || eclipsesOpen) overlaysOpen = false;  // one popup at a time
+        if (!overlaysOpen) return;
+        const float pw = 592.0f, lx = std::min(overlaysX, screenWidth - pw - 8.0f), py = toolbarHeight + 6.0f, ph = 428.0f;
+        uiShadowBox({ lx, py, pw, ph }, 0.92f);
+        ui.region({ lx, py, pw, ph });
+        const float tw = 280.0f, tx = lx + 6.0f, tx2 = lx + 302.0f;
+        float y = py + 10.0f, y2 = py + 10.0f;
+        auto row = [&](float x, float& yy, ov::Id id) {
+            bool v = ovOn[id];
+            const ov::Def& d = ov::defs()[id];
+            std::string label = d.name;
+            if (d.kind == ov::Tile) label += "  (map)";
+            if (ui.toggle(x, yy, tw, label.c_str(), v, d.hint)) { setOverlay(id, v); if (v && d.kind == ov::Tile && mode != Mode::Map) setMode(Mode::Map); }
+            if (ovOn[id] && d.kind == ov::Feed) {
+                const std::string st = ovFeed.status(id);
+                if (!st.empty()) UiText(st.c_str(), (int)x + 26, (int)yy + 20, 10, { 120, 135, 160, 255 });
+                yy += 12;
+            }
+            yy += 24;
+        };
+        drawPopupSectionTitle(lx, y, "WEATHER AND OCEAN");
+        for (ov::Id id : { ov::SST, ov::AOD, ov::BUOYS, ov::NWS, ov::NHC }) row(tx, y, id);
+        y += 4; drawPopupSectionTitle(lx, y, "DISASTERS AND SPACE");
+        for (ov::Id id : { ov::GDACS, ov::FIREBALLS, ov::SITES }) row(tx, y, id);
+        y += 4; drawPopupSectionTitle(lx, y, "OPACITY");
+        ui.slider(tx, y, tw, "Overlay opacity", opts.ovOpacity, 0.2f, 1.0f);
+        drawPopupSectionTitle(lx + 296.0f, y2, "AVIATION");
+        for (ov::Id id : { ov::AIRPORTS, ov::METAR, ov::SIGMET }) row(tx2, y2, id);
+        y2 += 4; drawPopupSectionTitle(lx + 296.0f, y2, "MARITIME");
+        for (ov::Id id : { ov::PORTS, ov::SEAMARKS, ov::CABLES }) row(tx2, y2, id);
+        y2 += 4; drawPopupSectionTitle(lx + 296.0f, y2, "REFERENCE");
+        for (ov::Id id : { ov::BORDERS, ov::STATES, ov::TIMEZONES, ov::RAIL }) row(tx2, y2, id);
+        if (ui.released) opts.save();
+        UiText("Imagery overlays draw on the Map view; everything else also draws on the globe.", (int)lx + 14, (int)(py + ph - 22), 11, { 120, 135, 160, 255 });
     };
 
     auto drawLayersPopup = [&]() {
@@ -3701,7 +3839,7 @@ int main(int argc, char** argv) {
                                 { "F", "follow / centre on the selection" }, { "H", "home: station on map, Sun in galaxy" }, { "R", "reset the view" }, { "Esc", "close panels, release, deselect, quit" } };
             const KV col2[] = { { "TIME", "" }, { "Space", "pause" }, { ", .  T  1  N", "slower / faster, reverse, real time, now" }, { "LAYERS", "" }, { "A", "live aircraft (ADS-B)" }, { "B", "ships (AIS)" }, { "[", "all / civilian / military traffic" }, { "'", "tactical view on the map" }, { "Shift", "hold: measure range and bearing (tactical)" },
                                 { "D  K  Z  X", "rain radar / clouds / wind / weather at centre" }, { "Y", "cycle base map" }, { "L  O  C  G", "labels / orbits / constellations / ground track" },
-                                { "F3 - F7", "quakes, fires, aurora, launches, decay" }, { "F8", "pass alerts on / off" }, { "U", "cycle units" }, { "J", "jump to a date and time" }, { "Q", "constellation lines" }, { "I", "city names" }, { "F10  F11", "presets / ambient tour" }, { "F1  F2  F12", "help / settings / screenshot" } };
+                                { "F3 - F7", "quakes, fires, aurora, launches, decay" }, { ";", "overlays: borders, airports, warnings, buoys..." }, { "F8", "pass alerts on / off" }, { "U", "cycle units" }, { "J", "jump to a date and time" }, { "Q", "constellation lines" }, { "I", "city names" }, { "F10  F11", "presets / ambient tour" }, { "F1  F2  F12", "help / settings / screenshot" } };
             auto column = [&](const KV* rows, int n, float x0) {
                 float y = hyy + 52.0f;
                 for (int i = 0; i < n; ++i) {
@@ -3814,6 +3952,7 @@ int main(int argc, char** argv) {
             if (mode == Mode::Map || mode == Mode::Globe) {
                 if (quakesOn || eventsOn || auroraOn) add(hazards.status());
                 if (launchesOn) add(launchFeed.status());
+                add(ovFeed.summary());
             }
             { const std::string es = imagery.status(); if (!es.empty()) add(es); }
             { const std::string ts = tleUpdater.status(); if (!ts.empty()) add(ts); }
@@ -4576,6 +4715,7 @@ int main(int argc, char** argv) {
         drawSatelliteOverlay();
         drawMissionOverlay();
         drawGlobeCities();
+        drawExtraOverlays();
         drawHazardOverlays();
         if (viewFade > 0.0f) {
             DrawRectangle(0, 0, (int)screenWidth, (int)screenHeight, Fade(BLACK, viewFade));
@@ -4584,6 +4724,7 @@ int main(int argc, char** argv) {
         drawToolbar();
         drawTopLeftReadout();
         drawLayersPopup();
+        drawOverlaysPopup();
         drawMissionsPopup();
         drawEclipsesPopup();
         drawPresetsPopup();

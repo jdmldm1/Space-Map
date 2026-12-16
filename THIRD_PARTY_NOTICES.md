@@ -21,6 +21,7 @@ the license of Space Map's own code; follow the upstream links for the exact ter
 | Earth map (`earth.jpg`) | Blue Marble imagery, NASA Earth Observatory |
 | City names (`cities.csv`) | [Natural Earth](https://www.naturalearthdata.com) populated places, public domain |
 | Spacecraft trajectories and outer-planet tracks (`missions/`) | Generated from [NASA/JPL Horizons](https://ssd.jpl.nasa.gov/horizons/) (public data); regenerate with `scripts/gen_missions.py` |
+| Borders, state lines, time zones, airports, ports (`overlays/`) | [Natural Earth](https://www.naturalearthdata.com), public domain; regenerate with `scripts/gen_overlays.py`. `sites.csv` (observatories, spaceports, ground stations) is a hand-made list of well-known public locations |
 | Messier objects (`deepsky.csv`) | [OpenNGC](https://github.com/mattiaverga/OpenNGC) by Mattia Verga, CC BY-SA 4.0 |
 | Orbital elements (`tle/`) | [CelesTrak](https://celestrak.org) (snapshot; refreshed at run time) |
 
@@ -46,5 +47,15 @@ the license of Space Map's own code; follow the upstream links for the exact ter
 | [Wikidata](https://www.wikidata.org) | Ship builder, operator, tonnage and photo, found by IMO number | CC0 |
 | [Planespotters.net](https://www.planespotters.net) | Aircraft photos in the "Learn more" card | Photographer credit and link shown on the card, as their API terms require |
 | JPL approximate planetary positions | Solar System | NASA/JPL, public data |
+| [NASA GIBS](https://earthdata.nasa.gov/gibs) (GHRSST MUR, MODIS aerosol) | Sea-surface temperature and smoke / dust overlays | NASA open data policy |
+| [OpenSeaMap](https://www.openseamap.org) | Seamarks overlay | ODbL, attribution required |
+| [OpenRailwayMap](https://www.openrailwaymap.org) | Railways overlay | ODbL (OpenStreetMap data); [tile usage policy](https://wiki.openstreetmap.org/wiki/OpenRailwayMap) |
+| [NOAA National Data Buoy Center](https://www.ndbc.noaa.gov) | Ocean buoy observations | Public domain |
+| [National Weather Service API](https://www.weather.gov/documentation/services-web-api) | US severe-weather warning polygons | Public domain |
+| [NOAA National Hurricane Center](https://www.nhc.noaa.gov) | Active tropical cyclones | Public domain |
+| [GDACS](https://www.gdacs.org) | Disaster alerts | Free for non-commercial use with attribution; see their terms |
+| [NASA / JPL CNEOS](https://cneos.jpl.nasa.gov/fireballs/) | Fireball detections | NASA open data policy |
+| [Aviation Weather Center](https://aviationweather.gov/data/api/) | METAR airport weather and SIGMETs | Public domain |
+| [TeleGeography Submarine Cable Map](https://www.submarinecablemap.com) | Submarine cable routes | CC BY-SA 4.0; attribution required. Cached for 14 days |
 
 Check each service's terms before commercial use or heavy automated use.
