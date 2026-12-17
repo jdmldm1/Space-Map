@@ -1514,10 +1514,11 @@ int main(int argc, char** argv) {
                 atT(43.5, [&]() { overlaysOpen = false; setOverlay(ov::NEO, false); decayOn = false; fences.zones.clear(); saveFences(); });
             }
             if (scenario == "cine2") { atT(0.5, [&]() { opts.showHints = false; cineStartTour(1); }); shotT(5.0, "d_sun"); shotT(20.0, "d_mars"); shotT(33.0, "d_jup"); atT(36.0, [&]() { cineStop(); }); }
-            if (scenario == "earth") {  // clouds in full daylight
-                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); selected = -1; follow = false; paused = true; opts.fx = 1; simTime = utcToUnix(2026, 12, 17, 15, 0, 0); });
-                atT(1.5, [&]() { faceGlobeTowards(35.0, -45.0); pitch = 0.1f; dist = distGoal = 12.0f; selected = -1; }); shotT(7.5, "e1");
-                atT(7.7, [&]() { faceGlobeTowards(-5.0, -30.0); dist = distGoal = 9.5f; selected = -1; }); shotT(13.0, "e2");
+            if (scenario == "earth") {  // the selected satellite's trail
+                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); follow = false; paused = true; opts.fx = 1; simTime = utcToUnix(2026, 12, 17, 15, 0, 0); for (size_t i = 0; i < entities.size(); ++i) if (entities[i].name.find("ISS (ZARYA)") != std::string::npos) { selected = (int)i; break; } });
+                atT(1.5, [&]() { follow = true; pitch = 0.35f; dist = distGoal = 6.6f; }); shotT(8.0, "e1");
+                atT(8.2, [&]() { dist = distGoal = 7.6f; pitch = 0.6f; }); shotT(14.0, "e2");
+                atT(14.2, [&]() { selected = -1; follow = false; });
             }
             if (scenario == "bodies") {  // the shaded Sun and planets in the solar-system view
                 atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Solar); opts.showMissions = false; paused = true; opts.fx = 1; timeScale = 1.0; selBody = BODY_SUN; followBody = true; focus(BODY_SUN); solarCam.goal = 0.05; });
@@ -2250,6 +2251,22 @@ int main(int argc, char** argv) {
             const Entity& e = entities[selected];
             if (showTrack) drawGroundTrack(e, simTime, earth.radiusKm, { 255, 220, 90, 255 });
             DrawLine3D(e.pos, Vector3Scale(Vector3Normalize(e.pos), earthR), Fade(WHITE, 0.5f));
+            if (e.orbit.useSgp4) {  // a glowing comet trail over the part of the orbit just flown, tapering and fading with age
+                const double span = e.orbit.period() * 0.20;
+                const int M = 40;
+                const Color tc = { 150, 215, 255, 255 };
+                BeginBlendMode(BLEND_ADDITIVE);
+                Vector3 pv = e.pos;
+                for (int k = 1; k <= M; ++k) {
+                    const Vector3 cur = toRender(e.orbit.positionAt(simTime - span * k / M));
+                    const float f0 = 1.0f - (float)(k - 1) / M, f1 = 1.0f - (float)k / M;
+                    const float px = Vector3Distance(cam.position, pv) * 0.0032f;
+                    DrawCylinderEx(pv, cur, px * (0.25f + 0.75f * f0), px * (0.25f + 0.75f * f1), 5, Fade(tc, 0.50f * f0 * f0));
+                    DrawCylinderEx(pv, cur, px * (0.7f + 1.6f * f0), px * (0.7f + 1.6f * f1), 5, Fade(tc, 0.10f * f0 * f0));   // soft outer glow
+                    pv = cur;
+                }
+                EndBlendMode();
+            }
 
             // Line-of-sight satellite footprint horizon circle
             const float satDist = Vector3Length(e.pos);
