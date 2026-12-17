@@ -72,7 +72,7 @@ A spiral galaxy with 17,000 real stars, zoomable from megaparsecs down to the Su
 
 **Look and feel**
 - **Cinematic effects** (Settings): bloom, sun lens flare, filmic tone mapping and vignette on the 3D views
-- A procedural Milky Way backdrop aligned to the real galactic plane, glowing aurora curtains on the globe, and a backlit atmosphere
+- A procedural Milky Way backdrop aligned to the real galactic plane, glowing aurora curtains on the globe, and a backlit atmosphere; on the globe, light-catching relief, deeper oceans with sky reflection, sunset-tinted clouds, shimmering city lights, night-side lightning and airglow
 - **Cinematic tours** (`F10`): three directed sequences with captions, Esc to exit
 - Presets, an ambient auto-tour (`F11`), a tactical map view (`'`) with NATO-style symbols, and a "Learn more" card with photos and links for any object
 - Metric, imperial and nautical units, date jumping, and saved settings

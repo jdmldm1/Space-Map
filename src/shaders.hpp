@@ -14,7 +14,7 @@ void main(){
 inline const char* FS_EARTH = R"(#version 330
 in vec2 uv; in vec3 nrm; in vec3 wpos;
 uniform sampler2D texture0; uniform vec3 sunDir; uniform vec3 viewPos; uniform vec3 sunObj;
-uniform float cloudT; uniform float cloudAmt; uniform float specAmt;
+uniform float cloudT; uniform float cloudAmt; uniform float specAmt; uniform float tm;
 uniform sampler2D texture1; uniform float nightAmt;
 out vec4 finalColor;
 float hash(vec3 p){ p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
@@ -40,19 +40,37 @@ void main(){
         cl = clouds(sp) * cloudAmt;
         shadow = clouds(normalize(sp + sunObj * 0.018)) * cloudAmt;
     }
-    float diff = max(d, 0.0);
+    // Relief: the imagery's brightness stands in for height, so ridges and valleys pick up light and shade near the terminator
+    vec3 dp1 = dFdx(wpos), dp2 = dFdy(wpos); vec2 du1 = dFdx(uv), du2 = dFdy(uv);
+    vec3 dp2perp = cross(dp2, N), dp1perp = cross(N, dp1);
+    vec3 Tg = dp2perp * du1.x + dp1perp * du2.x, Bt = dp2perp * du1.y + dp1perp * du2.y;
+    float inv = inversesqrt(max(max(dot(Tg, Tg), dot(Bt, Bt)), 1e-20));
+    vec2 st = vec2(1.0 / 2600.0, 1.0 / 2600.0);
+    float hE = dot(texture(texture0, uv + vec2(st.x, 0.0)).rgb, vec3(0.33)), hW = dot(texture(texture0, uv - vec2(st.x, 0.0)).rgb, vec3(0.33));
+    float hN = dot(texture(texture0, uv - vec2(0.0, st.y)).rgb, vec3(0.33)), hS = dot(texture(texture0, uv + vec2(0.0, st.y)).rgb, vec3(0.33));
+    vec3 Np = normalize(N - (Tg * inv) * (hE - hW) * 5.0 * (1.0 - water) - (Bt * inv) * (hS - hN) * 5.0 * (1.0 - water));
+    float diff = max(mix(d, dot(Np, sunDir), 0.85), 0.0);
+    float ndvE = max(dot(N, V), 0.0);
+    tex = mix(tex, tex * vec3(0.62, 0.80, 1.05), water * 0.55);                                  // deeper, richer ocean
     vec3 lit = tex * (0.045 + diff * 1.30) * (1.0 - 0.38 * shadow);
+    lit += vec3(0.20, 0.38, 0.75) * pow(1.0 - ndvE, 4.0) * water * (1.0 - cl) * day * 0.55;       // sky reflected at grazing angles
     vec3 H = normalize(sunDir + V);
     float glint = pow(max(dot(N, H), 0.0), 260.0) * specAmt * water * (1.0 - cl);
     lit += vec3(1.0, 0.93, 0.80) * glint * 0.85 * day;
     float ll = dot(texture(texture1, uv).rgb, vec3(0.30, 0.59, 0.11));
+    ll *= 0.86 + 0.28 * noise(sp * 420.0 + vec3(tm * 1.5));                                        // city lights shimmer
     vec3 night = tex * vec3(0.075, 0.095, 0.16) + vec3(1.0, 0.74, 0.42) * pow(ll, 0.85) * 2.1 * nightAmt * (1.0 - cl * 0.9);
+    float storm = smoothstep(0.62, 0.9, cl) * (1.0 - day);                                         // lightning flickering inside night-side storm clouds
+    vec3 cell = floor(sp * 70.0); float tick = floor(tm * 4.0);
+    night += vec3(0.85, 0.90, 1.0) * step(0.994, hash(cell + tick)) * step(0.5, hash(cell * 1.7 + tick)) * storm * (0.6 + 0.8 * noise(sp * 260.0)) * 2.2;
     vec3 col = mix(night, lit, day);
-    vec3 cloudCol = mix(vec3(0.045, 0.055, 0.085), vec3(0.20 + diff * 0.95), day);
+    vec3 warm = mix(vec3(1.0, 0.55, 0.38), vec3(1.0), smoothstep(0.02, 0.36, d));                  // clouds blush at sunrise and sunset
+    vec3 cloudCol = mix(vec3(0.045, 0.055, 0.085), vec3(0.20 + diff * 0.95) * warm, day);
     col = mix(col, cloudCol, cl * 0.93);
     col += vec3(0.35, 0.12, 0.02) * exp(-pow(d / 0.12, 2.0)) * 0.25;
     float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);
     col += vec3(0.20, 0.45, 1.0) * rim * (0.15 + 0.85 * day) * 0.6;
+    col += vec3(0.05, 0.28, 0.14) * pow(1.0 - max(dot(N, V), 0.0), 4.0) * (1.0 - day) * 0.5;      // faint airglow on the night limb
     finalColor = vec4(col, 1.0);
 })";
 
