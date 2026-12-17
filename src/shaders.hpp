@@ -55,7 +55,11 @@ void main(){
     vec3 lit = tex * (0.045 + diff * 1.30) * (1.0 - 0.38 * shadow);
     lit += vec3(0.20, 0.38, 0.75) * pow(1.0 - ndvE, 4.0) * water * (1.0 - cl) * day * 0.55;       // sky reflected at grazing angles
     vec3 H = normalize(sunDir + V);
-    float glint = pow(max(dot(N, H), 0.0), 260.0) * specAmt * water * (1.0 - cl);
+    vec3 q1 = sp * 320.0, q2 = sp * 1100.0;
+    vec3 wv = 0.65 * (vec3(noise(q1 + vec3(tm * 0.5, 0.0, 0.0)), noise(q1 + vec3(7.7, tm * 0.45, 0.0)), noise(q1 + vec3(3.1, 0.0, tm * 0.4))) - 0.5)
+            + 0.35 * (vec3(noise(q2 + vec3(tm * 0.9, 0.0, 0.0)), noise(q2 + vec3(5.3, tm * 0.8, 0.0)), noise(q2 + vec3(1.9, 0.0, tm * 0.7))) - 0.5);
+    vec3 Nw = normalize(N + wv * 0.05);                                                           // wave facets break the sun glint into sparkles
+    float glint = (pow(max(dot(Nw, H), 0.0), 220.0) * 0.9 + pow(max(dot(N, H), 0.0), 28.0) * 0.10) * specAmt * water * (1.0 - cl);
     lit += vec3(1.0, 0.93, 0.80) * glint * 0.85 * day;
     float ll = dot(texture(texture1, uv).rgb, vec3(0.30, 0.59, 0.11));
     ll *= 0.86 + 0.28 * noise(sp * 420.0 + vec3(tm * 1.5));                                        // city lights shimmer
@@ -76,19 +80,41 @@ void main(){
 
 inline const char* FS_ATMO = R"(#version 330
 in vec2 uv; in vec3 nrm; in vec3 wpos;
-uniform vec3 sunDir; uniform vec3 viewPos;
+uniform vec3 sunDir; uniform vec3 viewPos; uniform float planetR;
 out vec4 finalColor;
+// Ray-marched single scattering through a thin shell: Rayleigh (blue, and red where sunlight grazes the terminator) plus a forward Mie lobe.
+vec2 sphereHit(vec3 ro, vec3 rd, float R){
+    float b = dot(ro, rd), c = dot(ro, ro) - R * R, h = b * b - c;
+    if (h < 0.0) return vec2(1e9, -1e9);
+    h = sqrt(h); return vec2(-b - h, -b + h);
+}
 void main(){
-    vec3 N = normalize(nrm), V = normalize(viewPos - wpos);
-    float ndv = max(dot(N, V), 0.0);
-    float rim = pow(1.0 - ndv, 2.2);
-    float s = dot(N, sunDir);
-    float lit = smoothstep(-0.35, 0.35, s);
-    float sunset = exp(-pow(s / 0.20, 2.0));
-    vec3 col = mix(vec3(0.25, 0.55, 1.0), vec3(1.0, 0.48, 0.20), sunset * 0.6) * rim * (0.08 + 0.92 * lit);
-    col += vec3(0.55, 0.78, 1.0) * pow(1.0 - ndv, 6.0) * 0.40 * lit;
-    float back = pow(max(-dot(V, sunDir), 0.0), 5.0);           // forward scattering: a glowing ring when the Sun is behind the planet
-    col += vec3(1.0, 0.62, 0.30) * pow(1.0 - ndv, 3.0) * back * 1.15;
+    vec3 rd = normalize(wpos - viewPos);
+    float Ro = planetR * 1.035, Ri = planetR;
+    vec2 ho = sphereHit(viewPos, rd, Ro), hi = sphereHit(viewPos, rd, Ri);
+    float t0 = max(ho.x, 0.0), t1 = ho.y;
+    float overPlanet = 1.0;
+    if (hi.y > 0.0 && hi.x > 0.0) { t1 = min(t1, hi.x); overPlanet = 0.16; }   // the ray ends on the planet: only a light veil over the surface
+    if (t1 <= t0) discard;
+    const int N = 10;
+    float dt = (t1 - t0) / float(N);
+    float cosT = dot(rd, sunDir);
+    float rayleigh = 0.75 * (1.0 + cosT * cosT);
+    float g = 0.78, mie = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cosT, 1.5) * 0.06;
+    vec3 acc = vec3(0.0); float depth = 0.0;
+    for (int i = 0; i < N; i++) {
+        vec3 p = viewPos + rd * (t0 + (float(i) + 0.5) * dt);
+        float h = clamp((length(p) - Ri) / (Ro - Ri), 0.0, 1.0);
+        float dens = exp(-h * 4.2);
+        float mu = dot(normalize(p), sunDir);
+        float sunUp = smoothstep(-0.22, 0.10, mu);                   // sunlight reaching this point
+        vec3 sunCol = mix(vec3(1.0, 0.36, 0.12), vec3(1.0, 0.95, 0.88), smoothstep(-0.02, 0.45, mu));
+        depth += dens * dt;
+        vec3 scatter = vec3(0.16, 0.42, 1.0) * rayleigh + vec3(1.0, 0.85, 0.7) * mie;
+        acc += scatter * sunCol * sunUp * dens * dt * exp(-depth * 3.0);
+    }
+    vec3 col = acc * 70.0 / planetR * overPlanet;
+    col += vec3(0.01, 0.03, 0.08) * (1.0 - smoothstep(-0.3, 0.1, dot(normalize(wpos), sunDir)) * 0.0) * min(depth * 6.0 / planetR, 1.0) * 0.5;   // faint glow on the night limb
     finalColor = vec4(col, 1.0);
 })";
 
@@ -423,4 +449,33 @@ void main(){
     float cover = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, rho);
     if (ring && front && ringA > 0.0) { col = mix(col, ringC, ringA); cover = max(cover, ringA); }
     finalColor = vec4(col, cover);
+})";
+
+// A thin, high cirrus shell a little above the clouds: it parallaxes against them near the limb and picks up warm light at sunrise and sunset.
+inline const char* FS_CIRRUS = R"(#version 330
+in vec2 uv; in vec3 nrm; in vec3 wpos;
+uniform vec3 sunDir; uniform vec3 viewPos; uniform float cloudT;
+out vec4 finalColor;
+float hash(vec3 p){ p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float noise(vec3 x){
+    vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p){ float a = 0.5, s = 0.0; for (int i = 0; i < 4; i++) { s += a * noise(p); p = p * 2.07 + vec3(3.1, 1.3, 7.7); a *= 0.5; } return s; }
+void main(){
+    vec3 N = normalize(nrm), V = normalize(viewPos - wpos);
+    float lon = (uv.x - 0.5) * 6.2831853, lat = (0.5 - uv.y) * 3.1415927;
+    float w = fbm(vec3(lon * 3.0, lat * 9.0, 0.5));
+    float streak = fbm(vec3(lon * 7.0 + cloudT * 2.6 + w * 1.6, lat * 38.0, 2.0));          // stretched east-west like jet-stream wisps
+    float band = 0.45 + 0.55 * pow(abs(sin(lat * 2.6 + 0.4)), 1.2);
+    float a = smoothstep(0.50, 0.80, streak) * band * 0.55;
+    if (a < 0.01) discard;
+    float d = dot(N, sunDir);
+    float day = smoothstep(-0.10, 0.30, d);
+    vec3 warm = mix(vec3(1.0, 0.58, 0.40), vec3(1.0), smoothstep(0.02, 0.40, d));
+    vec3 col = mix(vec3(0.03, 0.04, 0.07), vec3(0.85 + 0.3 * max(d, 0.0)) * warm, day);
+    float ndv = max(dot(N, V), 0.0);
+    a *= (0.35 + 0.65 * day) * (0.7 + 0.6 * (1.0 - ndv));
+    finalColor = vec4(col, a);
 })";
