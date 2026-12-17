@@ -15,6 +15,7 @@ inline const char* FS_EARTH = R"(#version 330
 in vec2 uv; in vec3 nrm; in vec3 wpos;
 uniform sampler2D texture0; uniform vec3 sunDir; uniform vec3 viewPos; uniform vec3 sunObj;
 uniform float cloudT; uniform float cloudAmt; uniform float specAmt; uniform float tm;
+uniform sampler2D texture2; uniform float reliefAmt;
 uniform sampler2D texture1; uniform float nightAmt;
 out vec4 finalColor;
 float hash(vec3 p){ p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
@@ -45,10 +46,19 @@ void main(){
     vec3 dp2perp = cross(dp2, N), dp1perp = cross(N, dp1);
     vec3 Tg = dp2perp * du1.x + dp1perp * du2.x, Bt = dp2perp * du1.y + dp1perp * du2.y;
     float inv = inversesqrt(max(max(dot(Tg, Tg), dot(Bt, Bt)), 1e-20));
-    vec2 st = vec2(1.0 / 2600.0, 1.0 / 2600.0);
-    float hE = dot(texture(texture0, uv + vec2(st.x, 0.0)).rgb, vec3(0.33)), hW = dot(texture(texture0, uv - vec2(st.x, 0.0)).rgb, vec3(0.33));
-    float hN = dot(texture(texture0, uv - vec2(0.0, st.y)).rgb, vec3(0.33)), hS = dot(texture(texture0, uv + vec2(0.0, st.y)).rgb, vec3(0.33));
-    vec3 Np = normalize(N - (Tg * inv) * (hE - hW) * 5.0 * (1.0 - water) - (Bt * inv) * (hS - hN) * 5.0 * (1.0 - water));
+    float hE, hW, hN, hS, kRelief;
+    if (reliefAmt > 0.5) {                                     // real elevation (NASA ASTER GDEM), decoded and smoothed at start-up
+        vec2 st = vec2(1.0 / 2048.0, 1.0 / 1024.0);
+        hE = texture(texture2, uv + vec2(st.x, 0.0)).r; hW = texture(texture2, uv - vec2(st.x, 0.0)).r;
+        hN = texture(texture2, uv - vec2(0.0, st.y)).r; hS = texture(texture2, uv + vec2(0.0, st.y)).r;
+        kRelief = 26.0 * reliefAmt;
+    } else {                                                   // otherwise the imagery's own brightness stands in for height
+        vec2 st = vec2(1.0 / 2600.0, 1.0 / 2600.0);
+        hE = dot(texture(texture0, uv + vec2(st.x, 0.0)).rgb, vec3(0.33)); hW = dot(texture(texture0, uv - vec2(st.x, 0.0)).rgb, vec3(0.33));
+        hN = dot(texture(texture0, uv - vec2(0.0, st.y)).rgb, vec3(0.33)); hS = dot(texture(texture0, uv + vec2(0.0, st.y)).rgb, vec3(0.33));
+        kRelief = 5.0;
+    }
+    vec3 Np = normalize(N - (Tg * inv) * (hE - hW) * kRelief * (1.0 - water) - (Bt * inv) * (hS - hN) * kRelief * (1.0 - water));
     float diff = max(mix(d, dot(Np, sunDir), 0.85), 0.0);
     float ndvE = max(dot(N, V), 0.0);
     tex = mix(tex, tex * vec3(0.62, 0.80, 1.05), water * 0.55);                                  // deeper, richer ocean
@@ -69,7 +79,10 @@ void main(){
     night += vec3(0.85, 0.90, 1.0) * step(0.994, hash(cell + tick)) * step(0.5, hash(cell * 1.7 + tick)) * storm * (0.6 + 0.8 * noise(sp * 260.0)) * 2.2;
     vec3 col = mix(night, lit, day);
     vec3 warm = mix(vec3(1.0, 0.55, 0.38), vec3(1.0), smoothstep(0.02, 0.36, d));                  // clouds blush at sunrise and sunset
-    vec3 cloudCol = mix(vec3(0.045, 0.055, 0.085), vec3(0.20 + diff * 0.95) * warm, day);
+    float edge = cl - shadow;                                                                      // thicker than the sun-side neighbour: the far, shaded flank of a cloud
+    float volume = 1.0 - 0.42 * clamp(edge * 2.2, 0.0, 1.0) + 0.30 * clamp(-edge * 2.2, 0.0, 1.0);   // and its sun-facing flank glows
+    vec3 cloudCol = mix(vec3(0.045, 0.055, 0.085), vec3(0.20 + diff * 0.95) * warm * volume, day);
+    cloudCol += vec3(1.0, 0.85, 0.65) * pow(1.0 - ndvE, 3.0) * 0.18 * cl * day * smoothstep(0.0, 0.5, d);   // sunlit silhouette edges at the limb
     col = mix(col, cloudCol, cl * 0.93);
     col += vec3(0.35, 0.12, 0.02) * exp(-pow(d / 0.12, 2.0)) * 0.25;
     float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);

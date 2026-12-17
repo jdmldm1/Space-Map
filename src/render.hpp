@@ -56,6 +56,42 @@ inline Texture2D loadEarthTexture() {
     return texture;
 }
 
+// A coarse height map decoded from NASA's ASTER GDEM colour-relief image (assets/relief.jpg, via GIBS): colour encodes elevation, so a
+// luminance ramp recovers it, the ocean is flat, and a blur removes the colour-band terraces. Returns id 0 when the file is missing.
+inline Texture2D loadReliefTexture() {
+    const std::string path = paths::assetPath("assets/relief.jpg");
+    if (!FileExists(path.c_str())) return Texture2D{};
+    Image img = LoadImage(path.c_str());
+    if (!img.data) return Texture2D{};
+    ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8);
+    ImageResize(&img, 2048, 1024);
+    const int w = img.width, h = img.height;
+    std::vector<float> a((size_t)w * h), b((size_t)w * h);
+    const unsigned char* px = (const unsigned char*)img.data;
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+        const unsigned char* c = px + ((size_t)y * w + x) * 3;
+        const float r = c[0], g = c[1], bl = c[2];
+        const bool ocean = bl > g + 12.0f && bl > r + 25.0f;
+        const float lat = 90.0f - (y + 0.5f) * 180.0f / h, lon = (x + 0.5f) * 360.0f / w - 180.0f;
+        const bool caspian = lat > 36.0f && lat < 48.0f && lon > 46.0f && lon < 55.5f && std::fabs(r - g) < 14.0f && std::fabs(g - bl) < 14.0f;  // grey no-data patch
+        a[(size_t)y * w + x] = (ocean || caspian) ? 0.0f : std::pow(std::clamp(((0.299f * r + 0.587f * g + 0.114f * bl) - 95.0f) / 110.0f, 0.0f, 1.0f), 1.8f);  // plains stay flat, ranges stand out
+    }
+    UnloadImage(img);
+    for (int pass = 0; pass < 3; ++pass) {  // separable box blur, wrapping in longitude
+        const int R = 3;
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) { float s = 0; for (int k = -R; k <= R; ++k) s += a[(size_t)y * w + ((x + k) % w + w) % w]; b[(size_t)y * w + x] = s / (2 * R + 1); }
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) { float s = 0; for (int k = -R; k <= R; ++k) s += b[(size_t)std::clamp(y + k, 0, h - 1) * w + x]; a[(size_t)y * w + x] = s / (2 * R + 1); }
+    }
+    std::vector<unsigned char> out((size_t)w * h);
+    for (size_t i = 0; i < out.size(); ++i) out[i] = (unsigned char)std::clamp(a[i] * 255.0f, 0.0f, 255.0f);
+    Image g{ out.data(), w, h, 1, PIXELFORMAT_UNCOMPRESSED_GRAYSCALE };
+    Texture2D t = LoadTextureFromImage(g);
+    SetTextureFilter(t, TEXTURE_FILTER_BILINEAR);
+    SetTextureWrap(t, TEXTURE_WRAP_REPEAT);
+    TraceLog(LOG_INFO, "Relief height map: %s", path.c_str());
+    return t;
+}
+
 inline void saveShot(const std::string& name) {
     rlDrawRenderBatchActive();  // flush batched 2D drawing (the HUD) before reading the framebuffer
     const int w = GetRenderWidth(), h = GetRenderHeight();

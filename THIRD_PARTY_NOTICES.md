@@ -19,6 +19,7 @@ the license of Space Map's own code; follow the upstream links for the exact ter
 | Star catalogue (`stars.csv`) | [HYG database v4](https://github.com/astronexus/HYG-Database), CC BY-SA 4.0 |
 | Constellation figures (`constellations.txt`) | [Stellarium](https://github.com/Stellarium/stellarium) "modern" sky culture line data, with star positions from HYG |
 | Earth map (`earth.jpg`) | Blue Marble imagery, NASA Earth Observatory |
+| Terrain relief (`relief.jpg`) | ASTER GDEM colour-relief image (NASA / METI), served by NASA GIBS; used as a coarse height map |
 | City names (`cities.csv`) | [Natural Earth](https://www.naturalearthdata.com) populated places, public domain |
 | Spacecraft trajectories and outer-planet tracks (`missions/`) | Generated from [NASA/JPL Horizons](https://ssd.jpl.nasa.gov/horizons/) (public data); regenerate with `scripts/gen_missions.py` |
 | Borders, state lines, time zones, airports, ports (`overlays/`) | [Natural Earth](https://www.naturalearthdata.com), public domain; regenerate with `scripts/gen_overlays.py`. `sites.csv` (observatories, spaceports, ground stations) is a hand-made list of well-known public locations |

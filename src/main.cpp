@@ -148,6 +148,12 @@ int main(int argc, char** argv) {
         UnloadImage(bi);
     }
     SetMaterialTexture(&earthModel.materials[0], MATERIAL_MAP_SPECULAR, nightTex);
+    {
+        const Texture2D reliefTex = loadReliefTexture();
+        if (reliefTex.id) SetMaterialTexture(&earthModel.materials[0], MATERIAL_MAP_NORMAL, reliefTex);
+        const float reliefOn = reliefTex.id ? 1.0f : 0.0f;
+        SetShaderValue(earthSh, GetShaderLocation(earthSh, "reliefAmt"), &reliefOn, SHADER_UNIFORM_FLOAT);
+    }
     const int earthNightLightsLoc = GetShaderLocation(earthSh, "nightAmt");
     const int mapNightLightsLoc = GetShaderLocation(mapSh, "nightAmt"), mapNightTextureLoc = GetShaderLocation(mapSh, "texture1");
     bool hdDay = false, hdNight = false;
@@ -1508,10 +1514,10 @@ int main(int argc, char** argv) {
                 atT(43.5, [&]() { overlaysOpen = false; setOverlay(ov::NEO, false); decayOn = false; fences.zones.clear(); saveFences(); });
             }
             if (scenario == "cine2") { atT(0.5, [&]() { opts.showHints = false; cineStartTour(1); }); shotT(5.0, "d_sun"); shotT(20.0, "d_mars"); shotT(33.0, "d_jup"); atT(36.0, [&]() { cineStop(); }); }
-            if (scenario == "earth") {  // satellites lit and in shadow
+            if (scenario == "earth") {  // clouds in full daylight
                 atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); selected = -1; follow = false; paused = true; opts.fx = 1; simTime = utcToUnix(2026, 12, 17, 15, 0, 0); });
-                atT(1.5, [&]() { faceGlobeTowards(20.0, 30.0); pitch = 0.2f; dist = distGoal = 16.0f; selected = -1; }); shotT(7.0, "e1");
-                atT(7.2, [&]() { faceGlobeTowards(10.0, 110.0); dist = distGoal = 20.0f; selected = -1; }); shotT(12.5, "e2");
+                atT(1.5, [&]() { faceGlobeTowards(35.0, -45.0); pitch = 0.1f; dist = distGoal = 12.0f; selected = -1; }); shotT(7.5, "e1");
+                atT(7.7, [&]() { faceGlobeTowards(-5.0, -30.0); dist = distGoal = 9.5f; selected = -1; }); shotT(13.0, "e2");
             }
             if (scenario == "bodies") {  // the shaded Sun and planets in the solar-system view
                 atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Solar); opts.showMissions = false; paused = true; opts.fx = 1; timeScale = 1.0; selBody = BODY_SUN; followBody = true; focus(BODY_SUN); solarCam.goal = 0.05; });
