@@ -18,6 +18,9 @@
 #include <vector>
 
 #include "adsb.hpp"
+#include "api_server.hpp"
+#include "skytonight.hpp"
+#include "apisnap.hpp"
 #include "catalog.hpp"
 #include "decay.hpp"
 #include "cities.hpp"
@@ -29,6 +32,9 @@
 #include "galaxy.hpp"
 #include "hazards.hpp"
 #include "overlays.hpp"
+#include "conjunction.hpp"
+#include "geofence.hpp"
+#include "permalink.hpp"
 #include "history.hpp"
 #include "icons.hpp"
 #include "launches.hpp"
@@ -59,12 +65,15 @@ static void traceFilter(int level, const char* text, va_list args) {
 }
 
 int main(int argc, char** argv) {
-    std::string shotPrefix, scenario, scenarioPrefix = "scn_";
+    std::string shotPrefix, scenario, scenarioPrefix = "scn_", startLink;
+    int apiPortArg = -1;
     bool benchMode = false;
     for (int i = 1; i < argc; ++i) {
         if (i + 1 < argc && std::string(argv[i]) == "--shot") shotPrefix = argv[i + 1];
         if (i + 1 < argc && std::string(argv[i]) == "--scenario") scenario = argv[i + 1];
         if (i + 1 < argc && std::string(argv[i]) == "--scenario-prefix") scenarioPrefix = argv[i + 1];
+        if (i + 1 < argc && std::string(argv[i]) == "--link") startLink = argv[i + 1];
+        if (i + 1 < argc && std::string(argv[i]) == "--api") apiPortArg = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--bench") benchMode = true;
     }
 
@@ -103,6 +112,14 @@ int main(int argc, char** argv) {
     Shader atmoSh = LoadShaderFromMemory(VS, FS_ATMO);
     Shader moonSh = LoadShaderFromMemory(VS, FS_MOON);
     Shader mapSh = LoadShaderFromMemory(VS2D, FS_MERC);
+    Shader brightSh = LoadShaderFromMemory(nullptr, FS_BRIGHT), blurSh = LoadShaderFromMemory(nullptr, FS_BLUR), fxSh = LoadShaderFromMemory(nullptr, FS_FX);
+    const int brightTexelLoc = GetShaderLocation(brightSh, "texel"), blurDirLoc = GetShaderLocation(blurSh, "dir");
+    const int fxBloomALoc = GetShaderLocation(fxSh, "bloomA"), fxBloomBLoc = GetShaderLocation(fxSh, "bloomB"), fxResLoc = GetShaderLocation(fxSh, "res"), fxBloomAmtLoc = GetShaderLocation(fxSh, "bloomAmt");
+    const int fxVignetteLoc = GetShaderLocation(fxSh, "vignette"), fxSunPosLoc = GetShaderLocation(fxSh, "sunPos"), fxSunAmtLoc = GetShaderLocation(fxSh, "sunAmt"), fxAaLoc = GetShaderLocation(fxSh, "aa");
+    Shader mwSh = LoadShaderFromMemory(nullptr, FS_MILKYWAY);
+    const int mwFwdLoc = GetShaderLocation(mwSh, "camFwd"), mwRightLoc = GetShaderLocation(mwSh, "camRight"), mwUpLoc = GetShaderLocation(mwSh, "camUp"), mwTanLoc = GetShaderLocation(mwSh, "tanHalf");
+    const int mwResLoc = GetShaderLocation(mwSh, "res"), mwCentreLoc = GetShaderLocation(mwSh, "galCentre"), mwPoleLoc = GetShaderLocation(mwSh, "galPole"), mwE90Loc = GetShaderLocation(mwSh, "galE90"), mwAmtLoc = GetShaderLocation(mwSh, "amt");
+    RenderTexture2D fxScene{}, fxA{}, fxB{}, fxC{}, fxD{};  // scene, then half-resolution and quarter-resolution glow buffers
     Shader mapNightSh = LoadShaderFromMemory(VS2D, FS_NIGHT_OVERLAY);
     const int mapNightSunLoc = GetShaderLocation(mapNightSh, "sunEcef"), mapNightCenterLoc = GetShaderLocation(mapNightSh, "center"), mapNightSpanLoc = GetShaderLocation(mapNightSh, "span");
     RenderTexture2D miniGlobeTex = LoadRenderTexture(140, 140);
@@ -139,6 +156,14 @@ int main(int argc, char** argv) {
     const std::vector<ConstellationLabel>& consLabels = constellationFigures.labels;
     Model atmoModel = LoadModelFromMesh(makeSphere(earthR * 1.035f, 64, 128));
     atmoModel.materials[0].shader = atmoSh;
+    // Aurora shells: two thin additive spheres sampling a 1-degree texture built from the OVATION forecast
+    Shader auroraSh = LoadShaderFromMemory(VS, FS_AURORA);
+    const int auroraSunLoc = GetShaderLocation(auroraSh, "sunDir"), auroraViewLoc = GetShaderLocation(auroraSh, "viewPos"), auroraTimeLoc = GetShaderLocation(auroraSh, "t"), auroraLayerLoc = GetShaderLocation(auroraSh, "layer");
+    std::vector<unsigned char> auroraPix(360 * 181, 0);
+    Texture2D auroraTex = LoadTextureFromImage(Image{ auroraPix.data(), 360, 181, 1, PIXELFORMAT_UNCOMPRESSED_GRAYSCALE });
+    SetTextureFilter(auroraTex, TEXTURE_FILTER_BILINEAR); SetTextureWrap(auroraTex, TEXTURE_WRAP_REPEAT);
+    Model auroraLow = LoadModelFromMesh(makeSphere(earthR * 1.010f, 48, 96)), auroraHigh = LoadModelFromMesh(makeSphere(earthR * 1.030f, 48, 96));
+    for (Model* m : { &auroraLow, &auroraHigh }) { m->materials[0].shader = auroraSh; SetMaterialTexture(&m->materials[0], MATERIAL_MAP_DIFFUSE, auroraTex); }
     Model moonModel = LoadModelFromMesh(makeSphere(1.7374f, 32, 64));
     moonModel.materials[0].shader = moonSh;
 
@@ -173,6 +198,7 @@ int main(int argc, char** argv) {
     TileCache tiles(paths::dataPath("tiles"));
     bool tilesStarted = false;
     AdsbFeed adsb(paths::dataPath("adsb_tmp.json"));
+    adsb.setReceiver(opts.adsbReceiver);
     adsb.start();
     const std::string appDir = paths::dataDirectory();
     AisFeed ais(appDir, opts.aisNmea);
@@ -195,11 +221,64 @@ int main(int argc, char** argv) {
     unsigned ovVer[ov::COUNT];
     int ovTileLayer[ov::COUNT], ovTileMax[ov::COUNT];
     for (int i = 0; i < ov::COUNT; ++i) { ovVer[i] = ~0u; ovTileLayer[i] = -1; ovTileMax[i] = 7; }
-    bool overlaysOpen = false;
-    float overlaysX = 8.0f;
+    bool overlaysOpen = false, alertsOpen = false, approachOpen = false;
+    float overlaysX = 8.0f, alertsX = 8.0f, approachX = 8.0f;
+    Geofences fences;
+    fences.load(paths::dataPath("geofences.txt"));
+    bool zonesDirty = true;
+    ov::Data zoneData;
+    int zoneRadiusIdx = 1;
+    double geoNext = 0, webhookWindow = 0;
+    int webhookSent = 0;
+    std::vector<std::string> alertLog;
+    ApiServer api;  // optional read-only JSON on 127.0.0.1 (api_port in spacemap.cfg, or --api <port>)
+    struct ApiSnap { std::mutex m; std::string status = "{}", aircraft = "{\"count\":0,\"aircraft\":[]}", vessels = "{\"count\":0,\"vessels\":[]}", selected = "{\"selected\":null}", alerts = "{\"alerts\":[]}"; };
+    auto apiSnap = std::make_shared<ApiSnap>();
+    double apiNext = 0;
+    {
+        const int want = apiPortArg >= 0 ? apiPortArg : opts.apiPort;
+        if (want > 0) {
+            auto snap = apiSnap;
+            const int got = api.start(want, [snap](const std::string& path) {
+                ApiResponse r;
+                std::lock_guard<std::mutex> lk(snap->m);
+                if (path == "/api/status" || path == "/api/status/") r.body = snap->status;
+                else if (path == "/api/aircraft") r.body = snap->aircraft;
+                else if (path == "/api/vessels") r.body = snap->vessels;
+                else if (path == "/api/selected") r.body = snap->selected;
+                else if (path == "/api/alerts") r.body = snap->alerts;
+                else { r.status = 404; r.body = "{\"error\":\"unknown path\",\"paths\":[\"/api/status\",\"/api/aircraft\",\"/api/vessels\",\"/api/selected\",\"/api/alerts\"]}"; }
+                return r;
+            });
+            if (got > 0) TraceLog(LOG_INFO, "API: http://127.0.0.1:%d/api/status", got); else TraceLog(LOG_WARNING, "API: could not listen on port %d", want);
+        }
+    }
+    // Close-approach screening runs on a worker thread; the state is shared so the thread can outlive a closed popup.
+    struct ApState { std::mutex m; std::vector<Approach> results; std::vector<std::string> names; std::string target; std::atomic<bool> busy{ false }, cancel{ false }; std::atomic<int> pct{ 0 }; double from = 0; };
+    auto ap = std::make_shared<ApState>();
+    std::function<void(const Link&)> applyLink;
+    std::function<std::string()> makeLink;
+    std::function<void()> startApproach, saveFences;  // assigned with the popups below; the dev scenarios above them call these
+    auto rebuildZones = [&]() {  // geofence circles as polylines, in the same form the overlays use
+        zoneData = ov::Data();
+        for (const Zone& z : fences.zones) {
+            std::vector<std::pair<double, double>> ring;
+            const double d = z.radiusKm / 6371.0, la = z.lat * DEG, lo = z.lon * DEG;
+            for (int k = 0; k <= 64; ++k) {
+                const double b = k * 2.0 * PI_D / 64.0;
+                const double la2 = std::asin(std::sin(la) * std::cos(d) + std::cos(la) * std::sin(d) * std::cos(b));
+                const double lo2 = lo + std::atan2(std::sin(b) * std::sin(d) * std::cos(la), std::cos(d) - std::sin(la) * std::sin(la2));
+                double deg = lo2 / DEG; deg = std::fmod(std::fmod(deg + 180.0, 360.0) + 360.0, 360.0) - 180.0;
+                ring.emplace_back(la2 / DEG, deg);
+            }
+            ov::addLine(zoneData, ring, 0, false, std::string("Geofence: ") + z.name + "  ·  " + std::to_string((int)z.radiusKm) + " km");
+        }
+        zonesDirty = false;
+    };
     LaunchFeed launchFeed(appDir + "launch_tmp.json");
     launchFeed.start();
-    bool quakesOn = false, eventsOn = false, auroraOn = false, launchesOn = false, decayOn = false;
+    bool quakesOn = false, eventsOn = false, auroraOn = false, launchesOn = false, decayOn = false, skyOn = false;
+    sky::Tonight skyCache; double skyCacheAt = -1e18; double skyCacheLat = 999, skyCacheLon = 999;
     std::vector<Quake> quakeList;
     std::vector<NaturalEvent> eventList;
     std::vector<AuroraPoint> auroraList;
@@ -794,11 +873,26 @@ int main(int argc, char** argv) {
 
     auto solarRelativePosition = [&](const Vec3d& p) { return Vector3Subtract(Vector3{ (float)p.x, (float)p.z, (float)-p.y }, solarCam.target); };
 
+    // Galactic axes in the scene's coordinates: the centre (RA 266.405, Dec -28.936), the north pole (RA 192.859, Dec 27.128) and the l = 90 direction.
+    const auto galAxes = []() {
+        auto eq = [](double raDeg, double decDeg) { const double ra = raDeg * DEG, dec = decDeg * DEG; return Vec3d{ std::cos(dec) * std::cos(ra), std::cos(dec) * std::sin(ra), std::sin(dec) }; };
+        const Vec3d gc = eq(266.40499, -28.93617), np = eq(192.85948, 27.12825);
+        const Vec3d e90{ np.y * gc.z - np.z * gc.y, np.z * gc.x - np.x * gc.z, np.x * gc.y - np.y * gc.x };
+        auto scene = [](const Vec3d& v) { return std::array<float, 3>{ (float)v.x, (float)v.z, (float)-v.y }; };
+        return std::array<std::array<float, 3>, 3>{ scene(gc), scene(np), scene(e90) };
+    }();
     auto drawStarBackdrop = [&](const Vector3& centre) {
-        for (const auto& p : band) {
-            if (Vector3DotProduct(p.first, fwd) <= 0.0f) continue;
-            const Vector2 s = projectToScreen(Vector3Add(centre, Vector3Scale(p.first, 100.0f)));
-            DrawPixelV(s, p.second);
+        {   // the Milky Way, painted per pixel behind everything else
+            const Vector3 right = Vector3Normalize(Vector3CrossProduct(fwd, cam.up)), up = Vector3CrossProduct(right, fwd);
+            const float tanY = std::tan(cam.fovy * 0.5f * (float)DEG), tanX = tanY * screenWidth / screenHeight, amt = 0.40f * opts.starBright;
+            const bool inTarget = opts.fx > 0 && mode != Mode::Map;
+            const float res[2] = { inTarget ? screenWidth : (float)GetRenderWidth(), inTarget ? screenHeight : (float)GetRenderHeight() }, tan2[2] = { tanX, tanY };
+            SetShaderValue(mwSh, mwFwdLoc, &fwd, SHADER_UNIFORM_VEC3); SetShaderValue(mwSh, mwRightLoc, &right, SHADER_UNIFORM_VEC3); SetShaderValue(mwSh, mwUpLoc, &up, SHADER_UNIFORM_VEC3);
+            SetShaderValue(mwSh, mwTanLoc, tan2, SHADER_UNIFORM_VEC2); SetShaderValue(mwSh, mwResLoc, res, SHADER_UNIFORM_VEC2); SetShaderValue(mwSh, mwAmtLoc, &amt, SHADER_UNIFORM_FLOAT);
+            SetShaderValue(mwSh, mwCentreLoc, galAxes[0].data(), SHADER_UNIFORM_VEC3); SetShaderValue(mwSh, mwPoleLoc, galAxes[1].data(), SHADER_UNIFORM_VEC3); SetShaderValue(mwSh, mwE90Loc, galAxes[2].data(), SHADER_UNIFORM_VEC3);
+            BeginShaderMode(mwSh);
+            DrawRectangle(0, 0, (int)screenWidth, (int)screenHeight, WHITE);
+            EndShaderMode();
         }
         if (opts.showConst)
             for (const ConstellationSegment& g : consSegs) {
@@ -811,7 +905,14 @@ int main(int argc, char** argv) {
             const Vector2 p = projectToScreen(Vector3Add(centre, Vector3Scale(s.direction, 100.0f)));
             const Color sc{ (unsigned char)std::min(255, (int)(s.color.r * opts.starBright)), (unsigned char)std::min(255, (int)(s.color.g * opts.starBright)), (unsigned char)std::min(255, (int)(s.color.b * opts.starBright)), 255 };
             if (s.pixelSize == 1) DrawPixelV(p, sc);
-            else DrawRectangle((int)p.x - s.pixelSize / 2, (int)p.y - s.pixelSize / 2, s.pixelSize, s.pixelSize, sc);
+            else {
+                DrawRectangle((int)p.x - s.pixelSize / 2, (int)p.y - s.pixelSize / 2, s.pixelSize, s.pixelSize, sc);
+                DrawCircleGradient((int)p.x, (int)p.y, 5.0f * s.pixelSize, Fade(sc, 0.16f), BLANK);                       // a soft halo on the brighter stars
+                if (s.pixelSize >= 3) {                                                                                       // and diffraction spikes on the brightest
+                    const float len = 13.0f * opts.starBright;
+                    DrawLineV({ p.x - len, p.y }, { p.x + len, p.y }, Fade(sc, 0.28f)); DrawLineV({ p.x, p.y - len }, { p.x, p.y + len }, Fade(sc, 0.28f));
+                }
+            }
         }
     };
 
@@ -922,6 +1023,149 @@ int main(int argc, char** argv) {
         else { yaw = std::atan2(sr.x, sr.z) + 3.14159f - 0.3f; pitch = -std::asin(sr.y) * 0.5f + 0.2f; }
         yawV = pitchV = 0;
     };
+    // ---- cinematic tours: directed camera moves with captions, the interface hidden and letterbox bars ----------------------
+    struct CineStep { double secs; const char* title; const char* sub; std::function<void()> enter; std::function<void(double)> tick; };
+    struct CineTour { const char* name; const char* blurb; std::vector<CineStep> steps; };
+    std::vector<CineTour> cineTours;
+    bool cineOn = false;
+    int cineTour = -1, cineStep = 0;
+    double cineStepStart = 0, cineStartAt = 0;
+    struct CineSave { Mode mode = Mode::Globe; bool paused = false, constellation = true, adsbOn = false, ships = false, missions = true; double timeScale = 1, simTime = 0; int satCategory = 0; } cineSave;
+    struct CineMap { double fu = 0, fv = 0, fz = 0, tu = 0, tv = 0, tz = 0; } cm;
+    auto mapFly = [&](double lat, double lon, double zoom) {
+        cm.fu = mapCentreU; cm.fv = mapCentreV; cm.fz = std::log(std::max(0.5, (double)mapWidthPx / screenWidth));
+        cm.tu = (lon + 180.0) / 360.0; cm.tv = mercatorWorldY(lat); cm.tz = std::log(zoom);
+    };
+    auto mapFlyTick = [&](double u) {
+        const double e = std::clamp(u / 0.75, 0.0, 1.0), s = e * e * (3.0 - 2.0 * e);  // smoothstep over the first three quarters of the step
+        mapCentreU = cm.fu + (cm.tu - cm.fu) * s; mapCentreV = cm.fv + (cm.tv - cm.fv) * s;
+        mapWidthPx = (float)(screenWidth * std::exp(cm.fz + (cm.tz - cm.fz) * s));
+    };
+    auto buildCineTours = [&]() {
+        const char* bodyFact[8] = {
+            "The closest planet to the Sun: a year here lasts just 88 days",
+            "The hottest planet, around 465 C under a runaway greenhouse",
+            "Home: seven tenths of the surface is ocean",
+            "Olympus Mons, the tallest known volcano, rises about 22 km",
+            "The Great Red Spot is a storm wider than Earth",
+            "The rings span some 280,000 km yet are mostly tens of metres thick",
+            "Tipped on its side by about 98 degrees, it rolls around the Sun",
+            "Winds here top 2,000 km/h, the fastest in the solar system" };
+        // 1. Earth from orbit
+        CineTour earthTour{ "Earth from orbit", "Day and night, the station, mega-constellations and the geostationary belt", {} };
+        earthTour.steps = {
+            { 9.0, "Planet Earth", "Every point you see is a real object, placed from live orbital data",
+              [&]() { setMode(Mode::Globe); selected = -1; follow = false; paused = false; timeScale = 1.0; faceSun(false); dist = distGoal = 20.0f; },
+              [&](double u) { dist = distGoal = (float)(20.0 - 6.0 * u); } },
+            { 12.0, "A day in twelve seconds", "The planet turns under the Sun and the city lights wake on the night side",
+              [&]() { timeScale = 1800.0; dist = distGoal = 14.0f; },
+              [&](double u) { dist = distGoal = (float)(14.0 - 1.5 * u); } },
+            { 8.0, "The night side", "Light is the clearest trace of where people live",
+              [&]() { timeScale = 1.0; faceSun(true); dist = distGoal = 12.5f; },
+              [&](double u) { dist = distGoal = (float)(12.5 - 1.0 * u); } },
+            { 11.0, "International Space Station", "About 420 km up, circling the Earth every 92 minutes",
+              [&]() { timeScale = 1.0; opts.satCategory = 1; pick("ISS (ZARYA)", 1.4f); },
+              [&](double u) { distGoal = (float)(1.4 - 0.8 * u); dist = distGoal; } },
+            { 10.0, "Starlink", "Thousands of satellites in low orbit make up the largest constellation ever flown",
+              [&]() { selected = -1; follow = false; opts.satCategory = 2; showConstellation = true; timeScale = 60.0; dist = distGoal = 18.0f; },
+              [&](double u) { dist = distGoal = (float)(18.0 + 3.0 * u); } },
+            { 10.0, "The geostationary belt", "At 35,786 km a satellite takes exactly a day to orbit and hangs over one spot",
+              [&]() { opts.satCategory = 6; timeScale = 1.0; pitch = 0.25f; dist = distGoal = 52.0f; },
+              [&](double u) { dist = distGoal = (float)(52.0 - 6.0 * u); } },
+            { 7.0, "Space Map", "Real orbits, live",
+              [&]() { opts.satCategory = cineSave.satCategory; faceSun(false); dist = distGoal = 22.0f; },
+              [&](double u) { dist = distGoal = (float)(22.0 + 6.0 * u); } } };
+        cineTours.push_back(earthTour);
+        // 2. Solar system and beyond
+        CineTour solarTour{ "Voyage through the solar system", "The Sun and each planet in turn, then out to the heart of the galaxy", {} };
+        auto spin = [&](double) { solarCam.yaw += 0.10f * frameSeconds; };
+        solarTour.steps.push_back({ 7.0, "The Sun", "It holds 99.8 percent of all the mass in the solar system",
+            [&]() { setMode(Mode::Solar); paused = false; timeScale = 2.0 * 86400.0; selBody = BODY_SUN; focus(BODY_SUN); }, spin });
+        const char* names[8] = { "Mercury", "Venus", "Earth", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune" };
+        for (int i = 0; i < 8; ++i) solarTour.steps.push_back({ 6.0, names[i], bodyFact[i], [&, i]() { focus(i); }, spin });
+        solarTour.steps.push_back({ 10.0, "The whole system", "Planets on real orbits, with time running thirty days a second",
+            [&]() { timeScale = 30.0 * 86400.0; focus(BODY_SUN); solarCam.goal = 40.0; }, spin });
+        solarTour.steps.push_back({ 8.0, "Our neighbourhood", "The Sun sits in the Orion Arm, some 26,000 light-years from the centre",
+            [&]() { setMode(Mode::Galaxy); timeScale = 1.0; selGal = galSunIdx; followGal = true; galCam.goal = 35.0; },
+            [&](double) { galCam.yaw += 0.08f * frameSeconds; } });
+        solarTour.steps.push_back({ 9.0, "The galactic centre", "Sagittarius A*, a black hole of about four million solar masses",
+            [&]() { selGal = galGcIdx; followGal = true; galCam.goal = 3000.0; },
+            [&](double) { galCam.yaw += 0.08f * frameSeconds; } });
+        cineTours.push_back(solarTour);
+        // 3. Live traffic on the map
+        CineTour mapTour{ "The living planet", "Ships and aircraft in real time: Dover, New York and Singapore", {} };
+        mapTour.steps = {
+            { 6.0, "The living planet", "Ships and aircraft, plotted as they move",
+              [&]() { setMode(Mode::Map); adsb.setEnabled(true); if (!shipsOn) toggleShips(); mapFly(25.0, 10.0, 1.2); mapFlyTick(1.0); }, nullptr },
+            { 10.0, "Dover Strait", "One of the busiest shipping lanes in the world", [&]() { mapFly(51.0, 1.5, 30.0); }, mapFlyTick },
+            { 10.0, "New York", "Aircraft stack up over the whole metropolitan area", [&]() { mapFly(40.7, -74.0, 25.0); }, mapFlyTick },
+            { 10.0, "Singapore Strait", "A chokepoint for container shipping between two oceans", [&]() { mapFly(1.2, 103.8, 30.0); }, mapFlyTick },
+            { 6.0, "Back to the big picture", "", [&]() { mapFly(25.0, 10.0, 1.2); }, mapFlyTick } };
+        cineTours.push_back(mapTour);
+    };
+    auto cineGoto = [&](int i) {
+        cineStep = i; cineStepStart = steadySeconds();
+        if (cineTours[cineTour].steps[i].enter) cineTours[cineTour].steps[i].enter();
+    };
+    auto cineStop = [&]() {
+        if (!cineOn) return;
+        cineOn = false;
+        opts.satCategory = cineSave.satCategory; showConstellation = cineSave.constellation; opts.showMissions = cineSave.missions;
+        adsb.setEnabled(cineSave.adsbOn); if (shipsOn != cineSave.ships) toggleShips();
+        selected = -1; follow = followBody = followGal = false;
+        setMode(cineSave.mode);
+        paused = cineSave.paused; timeScale = cineSave.timeScale;
+        simTime = std::fabs(cineSave.simTime - nowUnix()) < 10.0 ? nowUnix() : cineSave.simTime;  // back to live if it was live
+    };
+    auto cineStartTour = [&](int t) {
+        if (cineTours.empty()) buildCineTours();
+        if (t < 0 || t >= (int)cineTours.size()) return;
+        if (cineOn) cineStop();
+        cineSave = { mode, paused, showConstellation, adsb.enabled(), shipsOn, opts.showMissions, timeScale, simTime, opts.satCategory };
+        opts.showMissions = false;  // spacecraft paths and labels would clutter the shot
+        tourActive = false;
+        layersOpen = settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = overlaysOpen = alertsOpen = approachOpen = helpOpen = false;
+        cineOn = true; cineTour = t; cineStartAt = steadySeconds();
+        cineGoto(0);
+    };
+    auto cineTick = [&]() {
+        if (!cineOn) return;
+        const double now = steadySeconds();
+        if (IsKeyPressed(KEY_ESCAPE) || (now - cineStartAt > 0.6 && (IsMouseButtonPressed(MOUSE_BUTTON_LEFT) || IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)))) { cineStop(); return; }
+        const auto& steps = cineTours[cineTour].steps;
+        double u = (now - cineStepStart) / steps[cineStep].secs;
+        if (u >= 1.0 || IsKeyPressed(KEY_RIGHT)) {
+            if (cineStep + 1 >= (int)steps.size()) { cineStop(); return; }
+            cineGoto(cineStep + 1); u = 0.0;
+        }
+        if (steps[cineStep].tick) steps[cineStep].tick(std::clamp(u, 0.0, 1.0));
+    };
+    auto drawCine = [&]() {
+        if (!cineOn) return;
+        const double now = steadySeconds();
+        const CineStep& s = cineTours[cineTour].steps[cineStep];
+        const double inStep = now - cineStepStart, sinceStart = now - cineStartAt;
+        const float barH = screenHeight * 0.09f * (float)std::min(1.0, sinceStart / 1.0);
+        DrawRectangle(0, 0, (int)screenWidth, (int)barH, BLACK);
+        DrawRectangle(0, (int)(screenHeight - barH), (int)screenWidth, (int)barH + 1, BLACK);
+        const float a = (float)std::clamp(std::min(inStep / 0.8, (s.secs - inStep) / 0.8), 0.0, 1.0);
+        const int tw = UiMeasure(s.title, 30), sw = UiMeasure(s.sub, 15);
+        const int baseY = (int)(screenHeight - barH) - 92;
+        DrawRectangle(0, baseY - 14, (int)screenWidth, 96, Fade(BLACK, 0.35f * a));
+        UiText(s.title, (int)(screenWidth - tw) / 2, baseY, 30, Fade(WHITE, a));
+        UiText(s.sub, (int)(screenWidth - sw) / 2, baseY + 42, 15, Fade(Color{ 190, 210, 240, 255 }, a));
+        if (sinceStart < 4.5) {  // the tour title card
+            const float ta = (float)std::clamp(std::min(sinceStart / 0.8, (4.5 - sinceStart) / 0.8), 0.0, 1.0);
+            const char* nm = cineTours[cineTour].name;
+            UiText(nm, (int)(screenWidth - UiMeasure(nm, 44)) / 2, (int)(screenHeight * 0.38f), 44, Fade(WHITE, ta));
+        }
+        const char* hint = "Esc exit   -   Right arrow next";
+        UiText(hint, (int)(screenWidth - UiMeasure(hint, 11)) - 12, (int)(screenHeight - barH * 0.5f - 6), 11, Fade(WHITE, 0.45f));
+        const double total = [&]() { double t = 0; for (const auto& st : cineTours[cineTour].steps) t += st.secs; return t; }();
+        double done = 0; for (int i = 0; i < cineStep; ++i) done += cineTours[cineTour].steps[i].secs;
+        DrawRectangle(0, (int)(screenHeight - 3), (int)(screenWidth * (done + inStep) / total), 3, Fade(Color{ 120, 190, 255, 255 }, 0.8f));
+    };
+
     auto runScenario = [&]() -> bool {
         if (scenario.empty()) return false;
         struct Step { int frame; double sec; std::function<void()> fn; };
@@ -1238,6 +1482,71 @@ int main(int argc, char** argv) {
                 shotT(38.5, "o5_panel_all");
                 atT(39.0, [&]() { for (int i = 0; i < ov::COUNT; ++i) setOverlay((ov::Id)i, false); });
             }
+            if (scenario == "intel") {  // close approaches, geofence alerts, asteroid card, decay watch
+                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); pick("ISS (ZARYA)", 3.0f); approachOpen = true; startApproach(); });
+                shotT(25.0, "i1_approach");
+                atT(25.5, [&]() {
+                    approachOpen = false; selected = -1; follow = false; setMode(Mode::Map);
+                    mapWidthPx = screenWidth * 6.0; mapCentreU = (24.9 + 180.0) / 360.0;
+                    const double sn = std::sin(60.17 * DEG); mapCentreV = 0.5 - std::log((1 + sn) / (1 - sn)) / (4 * PI_D);
+                    adsb.setEnabled(true); shipsOn = true; ais.setEnabled(true);
+                    fences.zones.clear(); fences.add({ "Gulf of Finland", 59.9, 25.0, 100.0 }); fences.add({ "Helsinki", 60.17, 24.94, 25.0 }); fences.rules.anyAircraft = true; zonesDirty = true;
+                    alertsOpen = true;
+                    alertLog = { "17:42  Military aircraft RCH123 (C17) entered Gulf of Finland at 31000 ft", "17:40  Vessel TESTSHIP went dark in Helsinki: no AIS for 24 min, last seen making 12 kt" };
+                    setOverlay(ov::NEO, true);
+                });
+                shotT(40.0, "i2_alerts");
+                atT(40.5, [&]() { alertsOpen = false; setMode(Mode::Globe); adsb.setEnabled(false); shipsOn = false; ais.setEnabled(false); decayOn = true; distGoal = dist = 18.0f; faceGlobeTowards(30.0, 20.0); overlaysOpen = true; });
+                shotT(43.0, "i3_cards_overlays");
+                atT(43.5, [&]() { overlaysOpen = false; setOverlay(ov::NEO, false); decayOn = false; fences.zones.clear(); saveFences(); });
+            }
+            if (scenario == "cine2") { atT(0.5, [&]() { opts.showHints = false; cineStartTour(1); }); shotT(5.0, "d_sun"); shotT(20.0, "d_mars"); shotT(33.0, "d_jup"); atT(36.0, [&]() { cineStop(); }); }
+            if (scenario == "aurora") {  // the aurora shells seen from the night side over northern Canada
+                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); selected = -1; follow = false; paused = true; opts.fx = 1; simTime = utcToUnix(2026, 12, 17, 6, 40, 0); auroraOn = true; hazards.setAurora(true); faceGlobeTowards(66.0, -100.0); pitch = 0.75f; dist = distGoal = 13.0f; });
+                atT(12.0, [&]() { faceGlobeTowards(74.0, -100.0); dist = distGoal = 10.0f; }); shotT(14.0, "a1");
+                atT(14.2, [&]() { faceGlobeTowards(62.0, -100.0); dist = distGoal = 14.0f; }); shotT(16.0, "a2");
+                atT(16.2, [&]() { auroraOn = false; hazards.setAurora(false); });
+            }
+            if (scenario == "mw") {  // the procedural Milky Way from a few angles
+                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); selected = -1; follow = false; paused = true; opts.fx = 1; dist = distGoal = 70.0f; yaw = 0.3f; pitch = 0.15f; yawV = pitchV = 0; });
+                shotT(2.5, "w1");
+                atT(2.7, [&]() { yaw = 2.2f; pitch = -0.2f; }); shotT(4.5, "w2");
+                atT(4.7, [&]() { yaw = 4.0f; pitch = 0.5f; }); shotT(6.5, "w3");
+                atT(6.7, [&]() { const Vector3 sr = Vector3Normalize(toRender(sunDirEci(simTime))); yaw = std::atan2(sr.x, sr.z) + 3.14159f - 0.42f; pitch = -std::asin(sr.y); yawV = pitchV = 0; dist = distGoal = 15.0f; }); shotT(8.5, "w4_limb");
+            }
+            if (scenario == "fx") {  // the same views with the effects off, on and intense
+                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); selected = -1; follow = false; paused = true; faceSun(false); dist = distGoal = 15.0f; opts.fx = 0; });
+                shotT(3.0, "f1_off");
+                atT(3.2, [&]() { opts.fx = 1; }); shotT(5.0, "f2_on");
+                atT(5.2, [&]() { const Vector3 sr = Vector3Normalize(toRender(sunDirEci(simTime))); yaw = std::atan2(sr.x, sr.z) + 3.14159f - 0.50f; pitch = -std::asin(sr.y); yawV = pitchV = 0; dist = distGoal = 15.0f; opts.fx = 0; }); shotT(7.0, "f3_limb_off");
+                atT(7.2, [&]() { opts.fx = 1; }); shotT(9.0, "f4_limb_on");
+                atT(9.2, [&]() { opts.fx = 2; }); shotT(11.0, "f5_limb_intense");
+                atT(11.2, [&]() { setMode(Mode::Solar); opts.showMissions = false; solarCam.goal = solarCam.dist = 3.0; opts.fx = 1; }); shotT(14.0, "f6_solar");
+                atT(14.2, [&]() { setMode(Mode::Galaxy); }); shotT(17.0, "f7_galaxy");
+                atT(17.2, [&]() { setMode(Mode::Sky); station = { true, 60.17, 24.94 }; ++stationVer; }); shotT(21.0, "f8_sky");
+                atT(21.2, [&]() { opts.fx = 1; });
+            }
+            if (scenario == "cine3") { atT(0.5, [&]() { opts.showHints = false; cineStartTour(2); }); shotT(15.0, "m_dover"); shotT(25.0, "m_nyc"); shotT(35.0, "m_sing"); atT(38.0, [&]() { cineStop(); }); }
+            if (scenario == "cine") {  // each cinematic tour, a few frames of each
+                atT(0.5, [&]() { opts.showHints = false; cineStartTour(0); });
+                shotT(2.5, "c1_title"); shotT(15.0, "c1_night"); shotT(28.0, "c1_iss"); shotT(40.0, "c1_starlink"); shotT(50.0, "c1_geo");
+                atT(62.0, [&]() { cineStop(); cineStartTour(1); });
+                shotT(66.0, "c2_sun"); shotT(86.0, "c2_jupiter"); shotT(120.0, "c2_wide"); shotT(128.0, "c2_galaxy");
+                atT(140.0, [&]() { cineStop(); cineStartTour(2); });
+                shotT(158.0, "c3_dover");
+                atT(172.0, [&]() { cineStop(); });
+            }
+            if (scenario == "sky") {  // sky-tonight card and launch visibility from a ground station
+                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); station.set = true; station.lat = 28.54; station.lon = -81.38; skyOn = true; launchesOn = true; launchFeed.setEnabled(true); distGoal = dist = 14.0f; faceGlobeTowards(28.5, -81.4); });
+                shotT(12.0, "s1_sky");
+                atT(12.5, [&]() { skyOn = false; launchesOn = false; launchFeed.setEnabled(false); station.set = false; });
+            }
+            if (scenario == "link") {  // a shared link is applied, then the app writes a link for what it now shows
+                atT(0.5, [&]() { opts.showHints = false; Link l; const bool ok = parseLink("spacemap://v1?m=map&lat=48.8500&lon=2.3500&z=14.000&t=1797000000&ov=borders,airports&l=ab&base=1&sat=25544", l); TraceLog(LOG_INFO, "LINK parse %d", (int)ok); if (ok) applyLink(l); });
+                atT(3.0, [&]() { TraceLog(LOG_INFO, "LINK now %s", makeLink().c_str()); });
+                shotT(5.0, "l1_link");
+                atT(5.5, [&]() { for (int i = 0; i < ov::COUNT; ++i) setOverlay((ov::Id)i, false); adsb.setEnabled(false); shipsOn = false; ais.setEnabled(false); paused = false; simTime = nowUnix(); selected = -1; });
+            }
             if (scenario == "starship") {
                 at(5, [&]() { opts.showHints = false; opts.satLEO = opts.satMEO = opts.satGEO = opts.satHEO = false; setMode(Mode::Globe); selectMission(idx("starship"), false);
                               simTime = missions[idx("starship")].launch + 1500.0; paused = true; distGoal = dist = 30.0f; faceGlobeTowards(0.0, -10.0); });
@@ -1391,7 +1700,7 @@ int main(int argc, char** argv) {
             if (IsKeyPressed(KEY_ESCAPE)) {
                 if (tourActive) tourActive = false;
                 else if (follow || followBody || followGal) follow = followBody = followGal = false;
-                else if (helpOpen || settingsOpen || layersOpen || overlaysOpen || missionsOpen || eclipsesOpen || presetsOpen) { helpOpen = settingsOpen = layersOpen = overlaysOpen = missionsOpen = eclipsesOpen = presetsOpen = false; }
+                else if (helpOpen || settingsOpen || layersOpen || overlaysOpen || alertsOpen || approachOpen || missionsOpen || eclipsesOpen || presetsOpen) { helpOpen = settingsOpen = layersOpen = overlaysOpen = alertsOpen = approachOpen = missionsOpen = eclipsesOpen = presetsOpen = false; }
                 else if (selected >= 0 || selBody >= 0 || selGal >= 0 || selMission >= 0 || !selectedAc.empty() || selectedShip) { selected = selBody = selGal = selMission = -1; selectedAc.clear(); selectedShip = 0; }
                 else return true;
             }
@@ -1436,7 +1745,7 @@ int main(int argc, char** argv) {
             if (IsKeyPressed(KEY_F7)) { decayOn = !decayOn; if (decayOn) needGlobeOrMap(); }
             if (IsKeyPressed(KEY_APOSTROPHE)) setTactical(!opts.tactical);
             if (IsKeyPressed(KEY_LEFT_BRACKET)) { opts.milFilter = (opts.milFilter + 1) % 3; pushBanner(opts.milFilter == 0 ? "Showing all aircraft and ships" : opts.milFilter == 1 ? "Showing civilian aircraft and ships only" : "Showing military aircraft and ships only", Color{ 255, 150, 80, 255 }); }
-            if (IsKeyPressed(KEY_SEMICOLON)) { overlaysOpen = !overlaysOpen; if (overlaysOpen) layersOpen = settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = false; }
+            if (IsKeyPressed(KEY_SEMICOLON)) { overlaysOpen = !overlaysOpen; if (overlaysOpen) layersOpen = settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = alertsOpen = approachOpen = false; }
             if (IsKeyPressed(KEY_V)) { missionsOpen = !missionsOpen; if (missionsOpen) layersOpen = settingsOpen = eclipsesOpen = false; }
             if (IsKeyPressed(KEY_F9)) { eclipsesOpen = !eclipsesOpen; if (eclipsesOpen) layersOpen = settingsOpen = missionsOpen = false; }
             if (IsKeyPressed(KEY_F8)) { opts.passAlerts = !opts.passAlerts; pushBanner(opts.passAlerts ? (station.set ? "Pass alerts on" : "Pass alerts on - right-click to set your ground station") : "Pass alerts off", { 90, 200, 120, 255 }); }
@@ -1966,6 +2275,16 @@ int main(int argc, char** argv) {
             }
         }
         BeginBlendMode(BLEND_ADDITIVE);
+        if (auroraOn && !auroraList.empty()) {
+            const float tt = (float)GetTime();
+            SetShaderValue(auroraSh, auroraSunLoc, &sunSceneDirection, SHADER_UNIFORM_VEC3);
+            SetShaderValue(auroraSh, auroraViewLoc, &cam.position, SHADER_UNIFORM_VEC3);
+            SetShaderValue(auroraSh, auroraTimeLoc, &tt, SHADER_UNIFORM_FLOAT);
+            auroraLow.transform = auroraHigh.transform = earthModel.transform;
+            const float low = 0.0f, high = 1.0f;
+            SetShaderValue(auroraSh, auroraLayerLoc, &low, SHADER_UNIFORM_FLOAT); DrawModel(auroraLow, { 0, 0, 0 }, 1.0f, WHITE);
+            SetShaderValue(auroraSh, auroraLayerLoc, &high, SHADER_UNIFORM_FLOAT); DrawModel(auroraHigh, { 0, 0, 0 }, 1.0f, WHITE);
+        }
         DrawModel(atmoModel, { 0, 0, 0 }, 1.0f, WHITE);
         EndBlendMode();
         EndMode3D();
@@ -2568,7 +2887,7 @@ int main(int argc, char** argv) {
         }
 
         // Mini-Globe Picture-in-Picture (PiP) Inset
-        {
+        if (!cineOn) {
             BeginTextureMode(miniGlobeTex);
             ClearBackground(Color{ 10, 14, 24, 255 });
             Camera3D miniCam{};
@@ -2793,6 +3112,12 @@ int main(int argc, char** argv) {
         if (hazards.version() != hazardVer) {
             hazardVer = hazards.version();
             quakeList = hazards.quakes(); eventList = hazards.events(); auroraList = hazards.aurora(); spaceWx = hazards.weather();
+            std::fill(auroraPix.begin(), auroraPix.end(), (unsigned char)0);  // the forecast grid as a texture for the aurora shells
+            for (const AuroraPoint& a : auroraList) {
+                const int x = (((int)std::floor(a.lon + 180.0f)) % 360 + 360) % 360, y = std::clamp((int)std::floor(90.0f - a.lat), 0, 180);
+                auroraPix[(size_t)y * 360 + x] = (unsigned char)std::min(255, (int)(a.p * 2.55f));
+            }
+            UpdateTexture(auroraTex, auroraPix.data());
         }
         if (launchFeed.version() != launchVer) { launchVer = launchFeed.version(); launchList = launchFeed.launches(); }
     };
@@ -2815,7 +3140,7 @@ int main(int argc, char** argv) {
             const float cell = mode == Mode::Map ? (float)(mapWidthPx / 360.0) + 1.0f : std::clamp(0.111f * pxPerUnit * 0.8f, 1.6f, 14.0f);
             for (const AuroraPoint& a : auroraList) {
                 Vector2 s;
-                if (mode == Mode::Globe && a.p < 5) continue;
+                if (mode == Mode::Globe) continue;  // the globe draws the aurora as glowing shells instead
                 if (!viewPoint(a.lat, a.lon, s)) continue;
                 const float alpha = std::min(0.45f, a.p / 70.0f + 0.04f);
                 const Color c = a.p >= 30 ? Color{ 255, 120, 200, 255 } : a.p >= 12 ? Color{ 160, 255, 120, 255 } : Color{ 60, 235, 160, 255 };
@@ -2916,7 +3241,7 @@ int main(int argc, char** argv) {
             screenToLatLon(0, toolbarHeight, la1, lo0); screenToLatLon(screenWidth, screenHeight, la0, lo1);
             if (lo1 > lo0 && la1 > la0) ovFeed.setView(la0, lo0, la1, lo1); else ovFeed.setView(0, 0, 0, 0);
         }
-        if (!any) return;
+        if (!any && fences.zones.empty()) return;
         ov::View v;
         v.map = mode == Mode::Map; v.sw = screenWidth; v.sh = screenHeight; v.top = toolbarHeight;
         v.cu = mapCentreU; v.cv = mapCentreV; v.mapW = mapWidthPx;
@@ -2940,6 +3265,8 @@ int main(int argc, char** argv) {
         ov::Hover hov;
         static const ov::Id order[] = { ov::TIMEZONES, ov::STATES, ov::BORDERS, ov::CABLES, ov::SIGMET, ov::NWS, ov::PORTS, ov::AIRPORTS, ov::BUOYS, ov::METAR, ov::SITES, ov::GDACS, ov::FIREBALLS, ov::NHC };
         for (ov::Id id : order) if (ovOn[id] && ovData[id]) ov::drawOverlay(id, *ovData[id], v, proj, hov);
+        if (zonesDirty) rebuildZones();
+        ov::drawLines(zoneData, v, proj, hov, 2.0f, 0.95f, false, nullptr, 0, Color{ 255, 120, 60, 255 }, true);
         if (!hov.text.empty() && ui.tip.empty()) { ui.tip = hov.text; ui.tipAt = mouse; }
     };
 
@@ -2991,8 +3318,58 @@ int main(int argc, char** argv) {
                 std::string nm = l.name.substr(0, l.name.find(" | ")) + "  " + (l.mission.empty() ? "" : l.mission);
                 if (nm.size() > 28) nm = nm.substr(0, 27) + "...";
                 UiText(nm.c_str(), (int)cx + 88, (int)ry + 4, 13, textColor);
+                if (station.set && l.hasPad && !sky::launchVisibility(station, l.lat, l.lon, l.net, earth.radiusKm).empty()) DrawCircle((int)(cx + cw - 16), (int)ry + 12, 4.0f, Color{ 110, 230, 140, 255 });  // can be seen from your station
                 if (hv) { ui.tip = l.name + "  ·  " + l.provider + "  ·  " + l.pad + ", " + l.location + "  ·  " + l.statusName; ui.tipAt = mouse; }
                 if (ui.clicked(rr) && l.hasPad) focusLatLon(l.lat, l.lon);
+                if (hv && station.set && l.hasPad) { const std::string vis = sky::launchVisibility(station, l.lat, l.lon, l.net, earth.radiusKm); if (!vis.empty()) ui.tip += "  ·  from your station: " + vis; }
+            }
+            y += (int)h + 8;
+        }
+        if (ovOn[ov::NEO] && ovData[ov::NEO]) {
+            const auto& rowsN = ovData[ov::NEO]->rows;
+            const int n = (int)std::min<size_t>(rowsN.size(), 7);
+            const float h = 58.0f + std::max(1, n) * 36.0f + 6.0f;
+            uiShadowBox({ cx, (float)y, cw, h });
+            ui.region({ cx, (float)y, cw, h });
+            DrawRectangle((int)cx + 1, y + 1, 4, 52, Fade(Color{ 190, 160, 255, 255 }, 0.9f));
+            UiText("Asteroid flybys", (int)cx + 14, y + 8, 20, Color{ 200, 175, 255, 255 });
+            UiText("NASA / JPL  ·  LD = lunar distance (384,400 km)", (int)cx + 14, y + 33, 12, mutedColor);
+            if (n == 0) UiText("none in the next 60 days, or loading", (int)cx + 14, y + 62, 13, mutedColor);
+            for (int i = 0; i < n; ++i) {
+                const float ry = y + 58.0f + i * 36.0f;
+                UiText(rowsN[i].first.c_str(), (int)cx + 14, (int)ry + 2, 13, textColor);
+                UiText(rowsN[i].second.c_str(), (int)cx + 14, (int)ry + 19, 11, mutedColor);
+            }
+            y += (int)h + 8;
+        }
+        if (skyOn) {
+            const double nowT = nowUnix();
+            if (station.set && (nowT - skyCacheAt > 60.0 || station.lat != skyCacheLat || station.lon != skyCacheLon)) { skyCache = sky::compute(station, nowT, earth.radiusKm); skyCacheAt = nowT; skyCacheLat = station.lat; skyCacheLon = station.lon; }
+            const float h = station.set ? 262.0f : 84.0f;
+            uiShadowBox({ cx, (float)y, cw, h });
+            ui.region({ cx, (float)y, cw, h });
+            DrawRectangle((int)cx + 1, y + 1, 4, 52, Fade(Color{ 120, 170, 255, 255 }, 0.9f));
+            UiText("Sky tonight", (int)cx + 14, y + 8, 20, Color{ 150, 190, 255, 255 });
+            if (!station.set) UiText("Right-click the globe or map to set your ground station", (int)cx + 14, y + 40, 12, mutedColor);
+            else {
+                UiText(TextFormat("%.2f, %.2f  ·  times in UTC", station.lat, station.lon), (int)cx + 14, y + 33, 12, mutedColor);
+                const sky::Tonight& w = skyCache;
+                auto row = [&](float ry, const char* label, double t, const char* none) {
+                    UiText(label, (int)cx + 14, (int)ry, 13, mutedColor);
+                    const bool otherDay = t > 0 && std::floor(t / 86400.0) != std::floor(nowT / 86400.0);
+                    UiText(t > 0 ? (formatTime(t, "%H:%M") + (otherDay ? "  (next day)" : "")).c_str() : none, (int)cx + 190, (int)ry, 13, textColor);
+                };
+                float ry = y + 58.0f;
+                UiText(w.sunUp ? "The Sun is up" : "The Sun is down", (int)cx + 14, (int)ry, 13, w.sunUp ? Color{ 255, 220, 120, 255 } : textColor); ry += 22.0f;
+                row(ry, "Sunset", w.sunset, "none in 30 h"); ry += 20.0f;
+                row(ry, "Civil dusk (sky darkens)", w.civilDusk, "none in 30 h"); ry += 20.0f;
+                row(ry, "Astronomical dusk", w.astroDusk, "never fully dark"); ry += 20.0f;
+                row(ry, "Astronomical dawn", w.astroDawn, "never fully dark"); ry += 20.0f;
+                row(ry, "Sunrise", w.sunrise, "none in 30 h"); ry += 24.0f;
+                UiText(TextFormat("%s  ·  %.0f%% lit", w.phase.c_str(), w.illumination * 100.0), (int)cx + 14, (int)ry, 13, Color{ 230, 230, 200, 255 }); ry += 20.0f;
+                row(ry, "Moonrise", w.moonrise, "none in 30 h"); ry += 20.0f;
+                row(ry, "Moonset", w.moonset, "none in 30 h"); ry += 20.0f;
+                UiText(w.darkHours > 0 ? TextFormat("Moon-free dark sky: %.1f h", w.darkHours) : "No moon-free dark window tonight", (int)cx + 14, (int)ry, 13, w.darkHours > 0 ? Color{ 130, 220, 150, 255 } : mutedColor);
             }
             y += (int)h + 8;
         }
@@ -3017,8 +3394,11 @@ int main(int argc, char** argv) {
                 const Rectangle rr{ cx + 6, ry, cw - 12, 23 };
                 if (ui.hover(rr)) DrawRectangleRounded(rr, 0.2f, 4, Fade(WHITE, 0.08f));
                 UiText(TextFormat("%.0f km", low[i].first), (int)cx + 14, (int)ry + 4, 12, Color{ 255, 140, 110, 255 });
-                std::string nm = e.name; if (nm.size() > 26) nm = nm.substr(0, 25) + "...";
+                std::string nm = e.name; if (nm.size() > 17) nm = nm.substr(0, 16) + "...";
                 UiText(nm.c_str(), (int)cx + 78, (int)ry + 4, 13, textColor);
+                const double lifeDays = estimateLifetimeDays(e.orbit.a - earth.radiusKm, e.bstar);  // a rough re-entry estimate from the drag term
+                const char* life = lifeDays < 0 ? "" : lifeDays < 2.0 ? TextFormat("~%.0f h", lifeDays * 24.0) : lifeDays < 90.0 ? TextFormat("~%.0f d", lifeDays) : lifeDays < 700.0 ? TextFormat("~%.0f mo", lifeDays / 30.4) : TextFormat("~%.0f y", lifeDays / 365.25);
+                UiText(life, (int)(cx + cw - 12 - UiMeasure(life, 12)), (int)ry + 4, 12, Color{ 255, 170, 120, 255 });
                 if (ui.clicked(rr)) { if (mode != Mode::Globe) setMode(Mode::Globe); selected = low[i].second; selMission = -1; follow = true; distGoal = 0.6f; }
             }
             y += (int)h + 8;
@@ -3424,7 +3804,11 @@ int main(int argc, char** argv) {
         layersX = bx;
         if (addLeftToolbarButton("Layers", layersOpen, "Live layers, base map and filters")) { layersOpen = !layersOpen; if (layersOpen) settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = overlaysOpen = false; }
         overlaysX = bx;
-        if (addLeftToolbarButton("Overlays", overlaysOpen, "Borders, airports, weather warnings, buoys, cables, imagery  (;)")) { overlaysOpen = !overlaysOpen; if (overlaysOpen) layersOpen = settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = false; }
+        if (addLeftToolbarButton("Overlays", overlaysOpen, "Borders, airports, weather warnings, buoys, cables, imagery  (;)")) { overlaysOpen = !overlaysOpen; if (overlaysOpen) layersOpen = settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = alertsOpen = approachOpen = false; }
+        alertsX = bx;
+        if (addLeftToolbarButton("Alerts", alertsOpen, "Geofences, alert rules and webhook delivery")) { alertsOpen = !alertsOpen; if (alertsOpen) layersOpen = settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = overlaysOpen = approachOpen = false; }
+        approachX = bx;
+        if (satMode && addLeftToolbarButton("Approaches", approachOpen, "Close approaches for the selected satellite")) { approachOpen = !approachOpen; if (approachOpen) layersOpen = settingsOpen = missionsOpen = presetsOpen = eclipsesOpen = overlaysOpen = alertsOpen = false; }
         presetsX = bx;
         if (addLeftToolbarButton("Presets", presetsOpen, "Highlights & tour  (F10)")) { presetsOpen = !presetsOpen; if (presetsOpen) layersOpen = settingsOpen = missionsOpen = eclipsesOpen = false; }
         if (addLeftToolbarButton("Labels", showLabels, "Labels  (L)")) showLabels = !showLabels;
@@ -3518,10 +3902,234 @@ int main(int argc, char** argv) {
 
     };
 
+    // ---- geofence alerts, close approaches, shareable links and export ----------------------------------------------------
+    saveFences = [&]() { fences.save(paths::dataPath("geofences.txt")); zonesDirty = true; };
+    auto deliverAlerts = [&](const std::vector<std::string>& events) {
+        const double nowS = steadySeconds();
+        if (nowS - webhookWindow > 60.0) { webhookWindow = nowS; webhookSent = 0; }
+        int shown = 0;
+        for (const std::string& e : events) {
+            alertLog.insert(alertLog.begin(), formatTime(nowUnix(), "%H:%M") + "  " + e);
+            if (alertLog.size() > 8) alertLog.pop_back();
+            if (shown++ < 3) { pushBanner(e, Color{ 255, 150, 60, 255 }); if (opts.osNotify) osNotify("Space Map alert", e); }
+            if (!opts.webhook.empty() && webhookSent < 10) { ++webhookSent; postWebhook(opts.webhook, e, appDir); }  // at most 10 a minute
+        }
+    };
+
+    startApproach = [&]() {
+        if (selected < 0 || selected >= (int)entities.size()) { pushBanner("Select a satellite first, then screen it for close approaches.", Color{ 255, 190, 90, 255 }); return; }
+        if (ap->busy) return;
+        const Entity& t = entities[selected];
+        if (t.orbit.a < 6400.0 || t.orbit.a > 80000.0) { pushBanner("Close-approach screening works for Earth-orbiting satellites.", Color{ 255, 190, 90, 255 }); return; }
+        std::vector<std::pair<int, Orbit>> others;
+        for (size_t i = 0; i < entities.size(); ++i) {
+            const Entity& e = entities[i];
+            if ((int)i == selected || e.kind == Kind::Ship || e.kind == Kind::Constellation || e.orbit.a < 6400.0 || e.orbit.a > 80000.0) continue;
+            if (!conj::shellsOverlap(t.orbit, e.orbit, 80.0)) continue;
+            others.emplace_back((int)i, e.orbit);
+        }
+        { std::lock_guard<std::mutex> lk(ap->m); ap->results.clear(); ap->target = t.name; ap->from = simTime; }
+        ap->busy = true; ap->cancel = false; ap->pct = 0;
+        const Orbit target = t.orbit;
+        const double t0 = simTime;
+        auto state = ap;
+        std::thread([state, target, others = std::move(others), t0]() {
+            auto r = findApproaches(target, others, t0, 72.0, 50.0, &state->cancel, &state->pct, 40, true);
+            std::lock_guard<std::mutex> lk(state->m);
+            state->results = std::move(r);
+            state->busy = false;
+        }).detach();
+    };
+
+    makeLink = [&]() -> std::string {
+        Link l;
+        l.mode = mode == Mode::Map ? "map" : mode == Mode::Globe ? "globe" : mode == Mode::Sky ? "sky" : mode == Mode::Solar ? "solar" : "galaxy";
+        if (mode == Mode::Map) {
+            double la, lo; screenToLatLon(screenWidth * 0.5, screenHeight * 0.5, la, lo);
+            l.lat = la; l.lon = lo; l.zoom = mapWidthPx / screenWidth; l.hasView = true;
+        } else if (mode == Mode::Globe) {
+            const Vector3 c = Vector3Transform(cam.position, MatrixInvert(earthModel.transform));
+            const float len = Vector3Length(c);
+            if (len > 0.0f) { l.lat = std::asin(c.y / len) / DEG; l.lon = std::atan2(-c.z, c.x) / DEG; l.zoom = dist; l.hasView = true; }
+        }
+        if (std::fabs(simTime - nowUnix()) > 5.0) { l.t = simTime; l.hasTime = true; }
+        l.overlays = opts.overlays;
+        if (adsb.enabled()) l.layers += 'a';
+        if (shipsOn) l.layers += 'b';
+        if (opts.radarOn) l.layers += 'd';
+        if (opts.cloudsOn) l.layers += 'k';
+        if (opts.windOn) l.layers += 'w';
+        if (opts.tactical) l.layers += 'x';
+        l.base = opts.baseMap;
+        if (selected >= 0 && selected < (int)entities.size() && entities[selected].norad > 0) l.sat = entities[selected].norad;
+        return formatLink(l);
+    };
+
+    applyLink = [&](const Link& l) {
+        setMode(l.mode == "map" ? Mode::Map : l.mode == "globe" ? Mode::Globe : l.mode == "sky" ? Mode::Sky : l.mode == "solar" ? Mode::Solar : Mode::Galaxy);
+        if (l.mode == "map" && l.hasView) {
+            mapWidthPx = screenWidth * l.zoom; mapCentreU = (l.lon + 180.0) / 360.0;
+            const double sn = std::sin(l.lat * DEG); mapCentreV = 0.5 - std::log((1 + sn) / (1 - sn)) / (4 * PI_D);
+        } else if (l.mode == "globe" && l.hasView) { faceGlobeTowards(l.lat, l.lon); distGoal = dist = (float)std::clamp(l.zoom, (double)earthR + 0.3, 400.0); }
+        if (l.hasTime) { simTime = l.t; paused = true; }
+        for (int i = 0; i < ov::COUNT; ++i) {
+            const std::string key = std::string(",") + ov::defs()[i].key + ",", all = "," + l.overlays + ",";
+            const bool want = all.find(key) != std::string::npos;
+            if (want != ovOn[i]) setOverlay((ov::Id)i, want);
+        }
+        auto has = [&](char c) { return l.layers.find(c) != std::string::npos; };
+        adsb.setEnabled(has('a'));
+        if (has('b') != shipsOn) toggleShips();
+        if (has('d') != opts.radarOn) toggleRadar();
+        opts.cloudsOn = has('k'); opts.windOn = has('w');
+        if (has('x') != opts.tactical) setTactical(has('x'));
+        if (l.base >= 0) opts.baseMap = std::clamp(l.base, 0, 3);
+        if (l.sat > 0) for (size_t i = 0; i < entities.size(); ++i) if (entities[i].norad == l.sat) { selected = (int)i; break; }
+    };
+
+    auto exportView = [&]() {
+        GeoJsonWriter w;
+        for (const Aircraft& a : aircraftList) {
+            if (a.lat == 0 && a.lon == 0) continue;
+            w.point(a.lat, a.lon, { { "kind", "aircraft" }, { "callsign", a.call }, { "hex", a.hex }, { "type", a.type }, { "altitude_ft", std::to_string((int)a.altFt) }, { "speed_kt", std::to_string((int)a.gs) }, { "heading", std::to_string((int)a.track) }, { "military", classifyMilitary(a) ? "yes" : "no" } });
+        }
+        for (const Vessel& v : ships) {
+            if (!v.hasPos) continue;
+            w.point(v.lat, v.lon, { { "kind", "vessel" }, { "name", v.name }, { "mmsi", std::to_string(v.mmsi) }, { "type", ais::shipTypeName(v.shipType) }, { "speed_kt", std::to_string((int)v.sog) }, { "destination", v.dest }, { "military", ais::isMilitaryVessel(v) ? "yes" : "no" } });
+        }
+        for (int i = 0; i < ov::COUNT; ++i) {
+            if (!ovOn[i] || !ovData[i] || ov::defs()[i].kind == ov::Tile) continue;
+            for (const ov::Pt& p : ovData[i]->pts) w.point(p.g.lat, p.g.lon, { { "kind", ov::defs()[i].key }, { "label", p.label } });
+            for (const ov::Ln& l : ovData[i]->lines) {
+                std::vector<std::pair<double, double>> r;
+                for (const ov::Geo& g : l.v) r.emplace_back(g.lat, g.lon);
+                w.line(r, { { "kind", ov::defs()[i].key }, { "label", l.label } });
+            }
+        }
+        for (const ov::Ln& l : zoneData.lines) {
+            std::vector<std::pair<double, double>> r;
+            for (const ov::Geo& g : l.v) r.emplace_back(g.lat, g.lon);
+            w.line(r, { { "kind", "geofence" }, { "label", l.label } });
+        }
+        const std::string path = paths::dataPath("export_" + formatTime(nowUnix(), "%Y%m%d_%H%M%S") + ".geojson");
+        std::ofstream f(path, std::ios::binary);
+        f << w.str();
+        pushBanner(f.good() && w.count() > 0 ? "Exported " + std::to_string(w.count()) + " features to " + path : "Nothing to export: turn on aircraft, ships or an overlay first.", Color{ 120, 220, 160, 255 });
+    };
+
+    auto drawApproachPopup = [&]() {
+        if (!approachOpen) return;
+        if (layersOpen || settingsOpen || missionsOpen || presetsOpen || eclipsesOpen || overlaysOpen || alertsOpen) approachOpen = false;
+        if (!approachOpen) return;
+        std::vector<Approach> res; std::string target; double from = 0;
+        { std::lock_guard<std::mutex> lk(ap->m); res = ap->results; target = ap->target; from = ap->from; }
+        const bool busy = ap->busy;
+        const float pw = 430.0f, lx = std::max(8.0f, std::min(approachX, screenWidth - pw - 770.0f)), py = toolbarHeight + 6.0f;  // clear of the info cards on the right
+        const int rows = (int)std::min<size_t>(res.size(), 12);
+        const float ph = 150.0f + std::max(1, rows) * 25.0f;
+        uiShadowBox({ lx, py, pw, ph }, 0.94f);
+        ui.region({ lx, py, pw, ph });
+        UiText("CLOSE APPROACHES", (int)lx + 14, (int)py + 10, 13, { 150, 190, 255, 255 });
+        const bool haveSel = selected >= 0 && selected < (int)entities.size();
+        UiText(haveSel ? ("Selected: " + entities[selected].name).c_str() : "Select a satellite on the globe first", (int)lx + 14, (int)py + 30, 12, mutedColor);
+        if (ui.button({ lx + 14, py + 52, 250, 26 }, busy ? TextFormat("Screening...  %d%%", (int)ap->pct) : "Screen for the next 72 hours", false, "Propagates the selected satellite and every object in an overlapping orbital shell, then refines each encounter")) startApproach();
+        if (busy && ui.button({ lx + 272, py + 52, 70, 26 }, "Cancel")) ap->cancel = true;
+        if (!target.empty()) UiText(TextFormat("%s  ·  from %s UTC  ·  within 50 km", target.c_str(), formatTime(from, "%m-%d %H:%M").c_str()), (int)lx + 14, (int)py + 88, 12, textColor);
+        if (res.empty()) UiText(busy ? "working..." : target.empty() ? "no results yet" : "no approaches under 50 km", (int)lx + 14, (int)py + 112, 13, mutedColor);
+        for (int i = 0; i < rows; ++i) {
+            const Approach& a = res[i];
+            const Rectangle rr{ lx + 6, py + 108.0f + i * 25.0f, pw - 12, 24 };
+            const bool hv = ui.hover(rr);
+            if (hv) DrawRectangleRounded(rr, 0.2f, 4, Fade(WHITE, 0.08f));
+            const Color mc = a.missKm < 5.0 ? Color{ 255, 90, 80, 255 } : a.missKm < 15.0 ? Color{ 255, 170, 70, 255 } : textColor;
+            UiText(formatTime(a.t, "%m-%d %H:%M").c_str(), (int)rr.x + 8, (int)rr.y + 5, 12, textColor);
+            UiText(TextFormat("%.1f km", a.missKm), (int)rr.x + 112, (int)rr.y + 5, 12, mc);
+            UiText(TextFormat("%.1f km/s", a.relKms), (int)rr.x + 180, (int)rr.y + 5, 12, mutedColor);
+            std::string nm = a.index >= 0 && a.index < (int)entities.size() ? entities[a.index].name : ""; if (nm.size() > 22) nm = nm.substr(0, 21) + "...";
+            UiText(nm.c_str(), (int)rr.x + 252, (int)rr.y + 5, 12, textColor);
+            if (hv) { ui.tip = "Click to jump to 90 s before closest approach"; ui.tipAt = mouse; }
+            if (ui.clicked(rr) && a.index >= 0 && a.index < (int)entities.size()) {
+                simTime = a.t - 90.0; paused = false; timeScale = 1.0;
+                if (mode != Mode::Globe) setMode(Mode::Globe);
+                selected = a.index; follow = true; distGoal = 0.8f;
+            }
+        }
+        UiText("Screening uses element sets, good to a km or two near their epoch.", (int)lx + 14, (int)(py + ph - 36), 11, mutedColor);
+        UiText("Treat the list as a heads-up, not a collision probability.", (int)lx + 14, (int)(py + ph - 21), 11, mutedColor);
+    };
+
+    auto drawAlertsPopup = [&]() {
+        if (!alertsOpen) return;
+        if (layersOpen || settingsOpen || missionsOpen || presetsOpen || eclipsesOpen || overlaysOpen || approachOpen) alertsOpen = false;
+        if (!alertsOpen) return;
+        const float pw = 420.0f, lx = std::min(alertsX, screenWidth - pw - 8.0f), py = toolbarHeight + 6.0f;
+        const int nz = (int)fences.zones.size(), nl = (int)std::min<size_t>(alertLog.size(), 6);
+        const float ph = 44.0f + (19.0f + std::max(1, nz) * 24.0f + 62.0f) + (19.0f + 5 * 24.0f + 6.0f) + (19.0f + 24.0f + 36.0f) + (19.0f + std::max(1, nl) * 16.0f + 12.0f);
+        uiShadowBox({ lx, py, pw, ph }, 0.94f);
+        ui.region({ lx, py, pw, ph });
+        UiText("ALERTS AND GEOFENCES", (int)lx + 14, (int)py + 10, 13, { 150, 190, 255, 255 });
+        UiText(adsb.enabled() || shipsOn ? "watching the live aircraft and ship layers" : "turn on Aircraft (A) or Ships (B) to watch traffic", (int)lx + 14, (int)py + 28, 11, adsb.enabled() || shipsOn ? mutedColor : Color{ 255, 190, 90, 255 });
+        float y = py + 46.0f;
+        const float tx = lx + 6.0f, tw = pw - 12.0f;
+        drawPopupSectionTitle(lx, y, "ZONES");
+        if (nz == 0) { UiText("No zones yet. Pan the map, then add one below.", (int)tx + 8, (int)y + 4, 12, mutedColor); y += 24.0f; }
+        for (int i = 0; i < nz; ++i) {
+            const Zone& z = fences.zones[i];
+            const Rectangle rr{ tx, y, tw - 34, 22 };
+            if (ui.hover(rr)) DrawRectangleRounded(rr, 0.2f, 4, Fade(WHITE, 0.08f));
+            UiText(TextFormat("%s  ·  %.0f km  ·  %.2f, %.2f", z.name.c_str(), z.radiusKm, z.lat, z.lon), (int)rr.x + 8, (int)y + 4, 12, textColor);
+            if (ui.clicked(rr)) focusLatLon(z.lat, z.lon);
+            if (ui.button({ tx + tw - 28, y, 26, 22 }, "x", false, "Remove this zone")) { fences.remove((size_t)i); saveFences(); break; }
+            y += 24.0f;
+        }
+        y += 2.0f;
+        ui.stepper(tx, y, tw, "New zone radius", { "10 km", "25 km", "50 km", "100 km", "250 km" }, zoneRadiusIdx); y += 28.0f;
+        if (ui.button({ tx + 2, y, 240, 24 }, "Add a zone at the map centre", false, "Open the Map view, centre it where you want the zone, then click")) {
+            if (mode != Mode::Map) pushBanner("Open the Map view and centre it on the place to watch.", Color{ 255, 190, 90, 255 });
+            else if (nz >= 12) pushBanner("At most 12 zones.", Color{ 255, 190, 90, 255 });
+            else {
+                static const double radii[] = { 10, 25, 50, 100, 250 };
+                double la, lo; screenToLatLon(screenWidth * 0.5, screenHeight * 0.5, la, lo);
+                Zone z; z.name = "Zone " + std::to_string(nz + 1); z.lat = la; z.lon = lo; z.radiusKm = radii[std::clamp(zoneRadiusIdx, 0, 4)];
+                fences.add(z); saveFences();
+            }
+        }
+        y += 34.0f;
+        drawPopupSectionTitle(lx, y, "TRIGGERS");
+        bool ch = false;
+        ch |= ui.toggle(tx, y, tw, "Military aircraft and vessels enter a zone", fences.rules.military); y += 24.0f;
+        ch |= ui.toggle(tx, y, tw, "Any aircraft enters a zone", fences.rules.anyAircraft); y += 24.0f;
+        ch |= ui.toggle(tx, y, tw, "Any vessel enters a zone", fences.rules.anyVessel); y += 24.0f;
+        ch |= ui.toggle(tx, y, tw, "Vessel goes dark in a zone (no AIS for 20 min)", fences.rules.dark, "Only vessels that were making 2+ knots"); y += 24.0f;
+        ch |= ui.toggle(tx, y, tw, "Emergency squawk anywhere (7500, 7600, 7700)", fences.rules.emergency); y += 30.0f;
+        if (ch) { fences.reset(); saveFences(); }
+        drawPopupSectionTitle(lx, y, "DELIVERY");
+        ui.toggle(tx, y, tw, "Desktop notification", opts.osNotify); y += 24.0f;
+        std::string wh = opts.webhook.empty() ? "none" : opts.webhook.substr(0, opts.webhook.find('/', 8)) + "/...";
+        UiText(("Webhook: " + wh).c_str(), (int)tx + 8, (int)y + 5, 12, opts.webhook.empty() ? mutedColor : textColor);
+        if (ui.button({ tx + tw - 214, y, 90, 24 }, "Paste URL", false, "Paste a Discord or Slack incoming-webhook URL from the clipboard")) {
+            const char* c = GetClipboardText();
+            std::string u = c ? c : "";
+            while (!u.empty() && (u.back() == ' ' || u.back() == 10 || u.back() == 13)) u.pop_back();
+            while (!u.empty() && u.front() == ' ') u.erase(u.begin());
+            if (validWebhookUrl(u)) { opts.webhook = u; opts.save(); pushBanner("Webhook saved.", Color{ 120, 220, 160, 255 }); }
+            else pushBanner("The clipboard does not hold an https:// webhook URL.", Color{ 255, 190, 90, 255 });
+        }
+        if (ui.button({ tx + tw - 118, y, 54, 24 }, "Test") && !opts.webhook.empty()) { postWebhook(opts.webhook, "Space Map test alert", appDir); pushBanner("Test message sent.", Color{ 120, 220, 160, 255 }); }
+        if (ui.button({ tx + tw - 60, y, 56, 24 }, "Clear") && !opts.webhook.empty()) { opts.webhook.clear(); opts.save(); }
+        y += 36.0f;
+        drawPopupSectionTitle(lx, y, "RECENT ALERTS");
+        if (nl == 0) UiText("none yet", (int)tx + 8, (int)y, 12, mutedColor);
+        for (int i = 0; i < nl; ++i) {
+            std::string a = alertLog[i]; if (a.size() > 62) a = a.substr(0, 61) + "...";
+            UiText(a.c_str(), (int)tx + 8, (int)(y + i * 16.0f), 11, textColor);
+        }
+    };
+
     auto drawOverlaysPopup = [&]() {
-        if (layersOpen || settingsOpen || missionsOpen || presetsOpen || eclipsesOpen) overlaysOpen = false;  // one popup at a time
+        if (layersOpen || settingsOpen || missionsOpen || presetsOpen || eclipsesOpen || alertsOpen || approachOpen) overlaysOpen = false;  // one popup at a time
         if (!overlaysOpen) return;
-        const float pw = 592.0f, lx = std::min(overlaysX, screenWidth - pw - 8.0f), py = toolbarHeight + 6.0f, ph = 428.0f;
+        const float pw = 592.0f, lx = std::min(overlaysX, screenWidth - pw - 8.0f), py = toolbarHeight + 6.0f, ph = 480.0f;
         uiShadowBox({ lx, py, pw, ph }, 0.92f);
         ui.region({ lx, py, pw, ph });
         const float tw = 280.0f, tx = lx + 6.0f, tx2 = lx + 302.0f;
@@ -3542,7 +4150,7 @@ int main(int argc, char** argv) {
         drawPopupSectionTitle(lx, y, "WEATHER AND OCEAN");
         for (ov::Id id : { ov::SST, ov::AOD, ov::BUOYS, ov::NWS, ov::NHC }) row(tx, y, id);
         y += 4; drawPopupSectionTitle(lx, y, "DISASTERS AND SPACE");
-        for (ov::Id id : { ov::GDACS, ov::FIREBALLS, ov::SITES }) row(tx, y, id);
+        for (ov::Id id : { ov::GDACS, ov::FIREBALLS, ov::NEO, ov::SITES }) row(tx, y, id);
         y += 4; drawPopupSectionTitle(lx, y, "OPACITY");
         ui.slider(tx, y, tw, "Overlay opacity", opts.ovOpacity, 0.2f, 1.0f);
         drawPopupSectionTitle(lx + 296.0f, y2, "AVIATION");
@@ -3552,6 +4160,14 @@ int main(int argc, char** argv) {
         y2 += 4; drawPopupSectionTitle(lx + 296.0f, y2, "REFERENCE");
         for (ov::Id id : { ov::BORDERS, ov::STATES, ov::TIMEZONES, ov::RAIL }) row(tx2, y2, id);
         if (ui.released) opts.save();
+        float ys = py + ph - 84.0f;
+        drawPopupSectionTitle(lx, ys, "SHARE AND EXPORT");
+        if (ui.button({ tx + 2, ys, 176, 26 }, "Copy link to this view", false, "Copies a spacemap:// link with the view, time, layers and selection")) { SetClipboardText(makeLink().c_str()); pushBanner("Link copied to the clipboard.", Color{ 120, 220, 160, 255 }); }
+        if (ui.button({ tx + 184, ys, 176, 26 }, "Open link from clipboard", false, "Applies a spacemap:// link that was copied from another copy of the app")) {
+            const char* c = GetClipboardText(); Link l;
+            if (c && parseLink(c, l)) applyLink(l); else pushBanner("The clipboard does not hold a spacemap:// link.", Color{ 255, 190, 90, 255 });
+        }
+        if (ui.button({ tx + 366, ys, 210, 26 }, "Export visible data (GeoJSON)", false, "Aircraft, ships, enabled overlays and geofences, written to the data folder")) exportView();
         UiText("Imagery overlays draw on the Map view; everything else also draws on the globe.", (int)lx + 14, (int)(py + ph - 22), 11, { 120, 135, 160, 255 });
     };
 
@@ -3631,6 +4247,7 @@ int main(int argc, char** argv) {
                     { bool v = auroraOn; if (ui.toggle(tx, y, tw, "Aurora forecast + space weather   [F5]", v)) { auroraOn = v; hazards.setAurora(v); } y += 24; }
                     { bool v = launchesOn; if (ui.toggle(tx, y, tw, "Upcoming rocket launches   [F6]", v)) { launchesOn = v; launchFeed.setEnabled(v); } y += 24; }
                     ui.toggle(tx, y, tw, "Decay watch (low perigee)   [F7]", decayOn); y += 28;
+                    ui.toggle(tx, y, tw, "Sky tonight (twilight, Moon, dark window)", skyOn, "Needs your ground station: right-click the globe or map"); y += 28;
                 } else {
                     drawPopupSectionTitle(lx, y, "SKY");
                     ui.toggle(tx, y, tw, "Labels   [L]", showLabels); y += 24;
@@ -3746,11 +4363,23 @@ int main(int argc, char** argv) {
     auto drawPresetsPopup = [&]() {
         if (presetsOpen) {
             const float pw = 360.0f, lx = std::min(presetsX, screenWidth - pw - 8.0f), py = toolbarHeight + 6.0f;
-            const float ph = 74.0f + kNumHighlights * 32.0f;
+            if (cineTours.empty()) buildCineTours();
+            const float ph = 74.0f + 24.0f + (float)cineTours.size() * 34.0f + kNumHighlights * 32.0f;
             uiShadowBox({ lx, py, pw, ph }, 0.94f);
             ui.region({ lx, py, pw, ph });
             float y = py + 10.0f;
             const float tx = lx + 6.0f, tw = pw - 12.0f;
+            drawPopupSectionTitle(lx, y, "CINEMATIC TOURS");
+            for (int i = 0; i < (int)cineTours.size(); ++i) {
+                const Rectangle r{ tx, y, tw, 30.0f };
+                ui.region(r);
+                const bool hov = ui.hover(r);
+                if (hov) DrawRectangleRounded(r, 0.25f, 4, Color{ 255, 255, 255, 24 });
+                UiText(cineTours[i].name, (int)tx + 8, (int)y + 3, 13, hov ? WHITE : Color{ 215, 225, 240, 255 });
+                UiText(cineTours[i].blurb, (int)tx + 8, (int)y + 17, 10, mutedColor);
+                if (ui.clicked(r)) { presetsOpen = false; cineStartTour(i); }
+                y += 34.0f;
+            }
             drawPopupSectionTitle(lx, y, "AMBIENT TOUR");
             if (ui.toggle(tx, y, tw, "Auto-cycle highlights   [F11]", tourActive, "Smoothly advances through perspectives every 18s")) {
                 if (tourActive) { tourTimer = 0.0; applyHighlight(tourIndex); }
@@ -3779,7 +4408,7 @@ int main(int argc, char** argv) {
     auto drawSettingsPopup = [&]() {
         static bool settingsWas = false;
         if (settingsOpen) {
-            const float pw = 340.0f, lx = 8.0f, py = toolbarHeight + 6.0f, ph = 668.0f;
+            const float pw = 340.0f, lx = 8.0f, py = toolbarHeight + 6.0f, ph = 698.0f;
             uiShadowBox({ lx, py, pw, ph }, 0.94f);
             ui.region({ lx, py, pw, ph });
             float y = py + 10.0f;
@@ -3792,6 +4421,7 @@ int main(int argc, char** argv) {
             ui.toggle(tx, y, tw, "Show shortcut hints", opts.showHints); y += 24;
             ui.toggle(tx, y, tw, "Show status bar", opts.showStatus); y += 24;
             if (ui.toggle(tx, y, tw, "Vertical sync", opts.vsync)) { if (opts.vsync) SetWindowState(FLAG_VSYNC_HINT); else ClearWindowState(FLAG_VSYNC_HINT); } y += 28;
+            ui.stepper(tx, y, tw, "Cinematic effects", { "Off", "Cinematic", "Intense" }, opts.fx); y += 30;
             drawPopupSectionTitle(lx, y, "AIRCRAFT");
             ui.toggle(tx, y, tw, "Show aircraft on the ground", opts.acGround); y += 24;
             ui.stepper(tx, y, tw, "Minimum altitude", { "All", ">= 10,000 ft", ">= 20,000 ft", ">= 30,000 ft" }, opts.acMinAlt); y += 30;
@@ -4670,14 +5300,85 @@ int main(int argc, char** argv) {
         if (!shipsOn) toggleShips();
     }
 
+    // ---- post-processing: the 3D scene is drawn into a texture, glow is blurred from it, and one shader composites the result ----
+    auto ensureFxTargets = [&]() {
+        const int w = std::max(16, (int)screenWidth), h = std::max(16, (int)screenHeight);
+        if (fxScene.id != 0 && fxScene.texture.width == w && fxScene.texture.height == h) return;
+        for (RenderTexture2D* t : { &fxScene, &fxA, &fxB, &fxC, &fxD }) if (t->id != 0) UnloadRenderTexture(*t);
+        fxScene = LoadRenderTexture(w, h);
+        fxA = LoadRenderTexture(std::max(8, w / 2), std::max(8, h / 2)); fxB = LoadRenderTexture(std::max(8, w / 2), std::max(8, h / 2));
+        fxC = LoadRenderTexture(std::max(8, w / 4), std::max(8, h / 4)); fxD = LoadRenderTexture(std::max(8, w / 4), std::max(8, h / 4));
+        for (RenderTexture2D* t : { &fxScene, &fxA, &fxB, &fxC, &fxD }) { SetTextureFilter(t->texture, TEXTURE_FILTER_BILINEAR); SetTextureWrap(t->texture, TEXTURE_WRAP_CLAMP); }
+    };
+    // Draws `src` (stored upside down, as raylib stores render textures) into the target, optionally through a shader.
+    auto fxPass = [&](RenderTexture2D& dst, const Texture2D& src, const Shader* sh) {
+        BeginTextureMode(dst);
+        if (sh) BeginShaderMode(*sh);
+        DrawTexturePro(src, { 0, 0, (float)src.width, -(float)src.height }, { 0, 0, (float)dst.texture.width, (float)dst.texture.height }, { 0, 0 }, 0.0f, WHITE);
+        if (sh) EndShaderMode();
+        EndTextureMode();
+    };
+    auto fxBlur = [&](RenderTexture2D& a, RenderTexture2D& b) {  // a -> b horizontally, then b -> a vertically
+        const float tx[2] = { 1.0f / a.texture.width, 0.0f }, ty[2] = { 0.0f, 1.0f / a.texture.height };
+        SetShaderValue(blurSh, blurDirLoc, tx, SHADER_UNIFORM_VEC2); fxPass(b, a.texture, &blurSh);
+        SetShaderValue(blurSh, blurDirLoc, ty, SHADER_UNIFORM_VEC2); fxPass(a, b.texture, &blurSh);
+    };
+    auto runFx = [&]() {
+        const float strength = opts.fx >= 2 ? 1.0f : 0.55f;
+        const float texel[2] = { 1.0f / fxScene.texture.width, 1.0f / fxScene.texture.height };
+        SetShaderValue(brightSh, brightTexelLoc, texel, SHADER_UNIFORM_VEC2);
+        fxPass(fxA, fxScene.texture, &brightSh);
+        fxBlur(fxA, fxB); fxBlur(fxA, fxB);
+        fxPass(fxC, fxA.texture, nullptr);
+        fxBlur(fxC, fxD); fxBlur(fxC, fxD);
+        // where the Sun is on screen, and how much of it the Earth is hiding
+        float sunUv[2] = { 0.5f, 0.5f }, sunAmt = 0.0f;
+        if (opts.fx > 0) {
+            Vector3 sunWorld{}; bool have = false; float vis = 1.0f;
+            if (mode == Mode::Globe && Vector3DotProduct(sunSceneDirection, fwd) > 0.05f) {
+                sunWorld = Vector3Add(cam.position, Vector3Scale(sunSceneDirection, 100.0f)); have = true;
+                const float t = -Vector3DotProduct(cam.position, sunSceneDirection);
+                const float closest = t > 0.0f ? Vector3Length(Vector3Add(cam.position, Vector3Scale(sunSceneDirection, t))) : 1e9f;
+                vis = Clamp((closest - earthR) / (earthR * 0.05f), 0.0f, 1.0f);  // fades out as the Earth covers the Sun
+            } else if (mode == Mode::Solar) {
+                sunWorld = solarRelativePosition(bodyPos[BODY_SUN]);
+                have = Vector3DotProduct(Vector3Normalize(Vector3Subtract(sunWorld, cam.position)), fwd) > 0.05f; vis = 0.6f;
+            }
+            if (have) {
+                const Vector2 p = projectToScreen(sunWorld);
+                sunUv[0] = p.x / screenWidth; sunUv[1] = 1.0f - p.y / screenHeight;
+                const float off = std::max(std::fabs(sunUv[0] - 0.5f), std::fabs(sunUv[1] - 0.5f));
+                sunAmt = vis * strength * Clamp((0.95f - off) / 0.35f, 0.0f, 1.0f);  // fades as the Sun leaves the frame
+            }
+        }
+        const float res[2] = { screenWidth, screenHeight }, bloomAmt = 0.40f * strength + 0.12f, vig = opts.fx >= 2 ? 0.55f : 0.35f;
+        SetShaderValue(fxSh, fxResLoc, res, SHADER_UNIFORM_VEC2);
+        SetShaderValue(fxSh, fxBloomAmtLoc, &bloomAmt, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(fxSh, fxVignetteLoc, &vig, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(fxSh, fxSunPosLoc, sunUv, SHADER_UNIFORM_VEC2);
+        SetShaderValue(fxSh, fxSunAmtLoc, &sunAmt, SHADER_UNIFORM_FLOAT);
+        const float aa = (mode == Mode::Globe || mode == Mode::Solar) ? 1.0f : 0.0f;  // edge smoothing helps the globe and orbits, and would soften text in the sky views
+        SetShaderValue(fxSh, fxAaLoc, &aa, SHADER_UNIFORM_FLOAT);
+        BeginShaderMode(fxSh);
+        SetShaderValueTexture(fxSh, fxBloomALoc, fxA.texture);
+        SetShaderValueTexture(fxSh, fxBloomBLoc, fxC.texture);
+        DrawTexturePro(fxScene.texture, { 0, 0, (float)fxScene.texture.width, -(float)fxScene.texture.height }, { 0, 0, screenWidth, screenHeight }, { 0, 0 }, 0.0f, WHITE);
+        EndShaderMode();
+    };
+
     while (!WindowShouldClose()) {
         beginFrame();
         if (reportBenchmark()) break;
         swapInHighResolutionEarth();
         if (runScriptedTour()) break;
         if (runScenario()) break;
-        if (handleKeyboardAndSearch()) break;
-        handleMouseNavigation();
+        if (cineOn) {
+            cineTick();
+            handleMouseNavigation();  // its camera easing must keep running; a click ends the tour before it can steer
+        } else {
+            if (handleKeyboardAndSearch()) break;
+            handleMouseNavigation();
+        }
         if (!paused) simTime += frameSeconds * timeScale;
         if (tourActive) {
             tourTimer += (double)frameSeconds;
@@ -4697,14 +5398,45 @@ int main(int argc, char** argv) {
         projectSatellitesAndFindHover(); profAdd(9, stageT);
         recordHistory();
         refreshMapDataLayers();
+        if (!startLink.empty() && frame == 20) { Link l; if (parseLink(startLink, l)) applyLink(l); else TraceLog(LOG_WARNING, "--link: not a spacemap:// link"); startLink.clear(); }
+        if (!replayOn && (adsb.enabled() || shipsOn || !fences.zones.empty()) && steadySeconds() >= geoNext) {  // geofence rules, every 2 s
+            geoNext = steadySeconds() + 2.0;
+            const double sn = steadySeconds();
+            static const std::vector<Aircraft> noAircraft;
+            static const std::vector<Vessel> noVessels;
+            std::vector<double> ages(shipsOn ? ships.size() : 0);
+            for (size_t i = 0; i < ages.size(); ++i) ages[i] = sn - ships[i].stamp;
+            const auto events = fences.update(adsb.enabled() ? aircraftList : noAircraft, shipsOn ? ships : noVessels, ages, sn);
+            if (!events.empty()) deliverAlerts(events);
+        }
+        if (api.running() && steadySeconds() >= apiNext) {  // publish the API snapshot once a second
+            apiNext = steadySeconds() + 1.0;
+            const double sn = steadySeconds();
+            std::string sel = apisnap::selectedJson(false, "", 0, 0, 0, 0, 0);
+            if (selected >= 0 && selected < (int)entities.size()) {
+                const Entity& e = entities[selected];
+                if (e.orbit.a > 0) {
+                    const Vec3d p0 = e.orbit.positionAt(simTime), p1 = e.orbit.positionAt(simTime + 1.0);
+                    const double r = std::sqrt(p0.x * p0.x + p0.y * p0.y + p0.z * p0.z);
+                    const double v = std::sqrt((p1.x - p0.x) * (p1.x - p0.x) + (p1.y - p0.y) * (p1.y - p0.y) + (p1.z - p0.z) * (p1.z - p0.z));
+                    sel = apisnap::selectedJson(true, e.name, e.norad, e.orbit.a, e.orbit.period() / 60.0, r - earth.radiusKm, v);
+                }
+            }
+            std::string st = "{\"app\":\"spacemap\",\"time_utc\":\"" + formatTime(simTime, "%Y-%m-%dT%H:%M:%SZ") + "\",\"mode\":" + std::to_string((int)mode) + ",\"aircraft\":" + std::to_string(aircraftList.size()) + ",\"vessels\":" + std::to_string(ships.size()) + ",\"objects\":" + std::to_string(entities.size()) + "}";
+            std::string ac = apisnap::aircraftJson(adsb.enabled() ? aircraftList : std::vector<Aircraft>{}, sn), vs = apisnap::vesselsJson(shipsOn ? ships : std::vector<Vessel>{}, sn), al = apisnap::alertsJson(alertLog);
+            std::lock_guard<std::mutex> lk(apiSnap->m);
+            apiSnap->status = std::move(st); apiSnap->aircraft = std::move(ac); apiSnap->vessels = std::move(vs); apiSnap->selected = std::move(sel); apiSnap->alerts = std::move(al);
+        }
         pickSolarAndGalaxyObjects();
-        handleClicks();
+        if (!cineOn) handleClicks();
         updatePassPredictions();
         BeginDrawing();
         ClearBackground(mode == Mode::Galaxy ? Color{ 1, 1, 4, 255 } : Color{ 2, 3, 8, 255 });
         tiles.beginFrame((unsigned)frame);
 
 
+        const bool fxOn = opts.fx > 0 && mode != Mode::Map;  // the flat map stays crisp and untouched
+        if (fxOn) { ensureFxTargets(); BeginTextureMode(fxScene); ClearBackground(mode == Mode::Galaxy ? Color{ 1, 1, 4, 255 } : Color{ 2, 3, 8, 255 }); }
         switch (mode) {
             case Mode::Globe: drawGlobeScene(); break;
             case Mode::Map: drawMapScene(); break;
@@ -4712,6 +5444,7 @@ int main(int argc, char** argv) {
             case Mode::Sky: drawSkyScene(); break;
             case Mode::Galaxy: drawGalaxyScene(); break;
         }
+        if (fxOn) { EndTextureMode(); runFx(); }
         drawSatelliteOverlay();
         drawMissionOverlay();
         drawGlobeCities();
@@ -4721,10 +5454,13 @@ int main(int argc, char** argv) {
             DrawRectangle(0, 0, (int)screenWidth, (int)screenHeight, Fade(BLACK, viewFade));
             viewFade = std::max(0.0f, viewFade - frameSeconds * 2.6f);
         }
+        if (!cineOn) {
         drawToolbar();
         drawTopLeftReadout();
         drawLayersPopup();
         drawOverlaysPopup();
+        drawAlertsPopup();
+        drawApproachPopup();
         drawMissionsPopup();
         drawEclipsesPopup();
         drawPresetsPopup();
@@ -4742,6 +5478,8 @@ int main(int argc, char** argv) {
         drawBanners();
         drawIconSheet();
         drawSearchOverlay();
+        }
+        drawCine();
         ui.drawTooltip();
         ui.end();
         if (!pendingShot.empty()) { saveShot(pendingShot); pendingShot.clear(); }

@@ -46,6 +46,16 @@ public:
     void start() { th_ = std::thread([this] { loop(); }); }
     void setEnabled(bool on) { on_ = on; if (on) nextFetch_ = 0; }
     bool enabled() const { return on_; }
+    // A local receiver (dump1090, readsb, tar1090): http(s)://host:port/path/aircraft.json. Only a plain character set is accepted
+    // because the address ends up on a command line.
+    static bool validReceiverUrl(const std::string& u) {
+        if (u.compare(0, 7, "http://") != 0 && u.compare(0, 8, "https://") != 0) return false;
+        if (u.size() > 200) return false;
+        for (char c : u) if (!(std::isalnum((unsigned char)c) || c == '.' || c == ':' || c == '/' || c == '-' || c == '_')) return false;
+        return true;
+    }
+    void setReceiver(const std::string& url) { std::lock_guard<std::mutex> lk(m_); receiver_ = validReceiverUrl(url) ? url : ""; if (on_) nextFetch_ = 0; }
+    bool hasReceiver() { std::lock_guard<std::mutex> lk(m_); return !receiver_.empty(); }
     void setRegion(const AdsbRegion& r) { std::lock_guard<std::mutex> lk(m_); region_ = r; }
     unsigned version() { return version_; }
     std::string status() { std::lock_guard<std::mutex> lk(m_); return status_; }
@@ -60,6 +70,7 @@ public:
     static std::vector<Aircraft> parseAdsbLol(const std::string& s, double now) {
         std::vector<Aircraft> out;
         size_t p = s.find("\"ac\"");
+        if (p == std::string::npos) p = s.find("\"aircraft\"");  // dump1090 / readsb use this key
         if (p == std::string::npos) return out;
         p = s.find('[', p);
         if (p == std::string::npos) return out;
@@ -82,7 +93,9 @@ public:
             const std::string ab = rawField(o, "alt_baro");
             if (ab == "\"ground\"") a.ground = true;
             else if (!ab.empty()) { a.altFt = std::atof(ab.c_str()); a.hasAlt = true; }
-            num(o, "gs", a.gs); num(o, "track", a.track); num(o, "baro_rate", a.vrate);
+            else if (num(o, "altitude", a.altFt)) a.hasAlt = true;  // older dump1090
+            if (!num(o, "gs", a.gs)) num(o, "speed", a.gs);
+            num(o, "track", a.track); num(o, "baro_rate", a.vrate);
             { double flags = 0; if (num(o, "dbFlags", flags)) a.mil = ((int)flags & 1) != 0; }
             double seen = 0; num(o, "seen_pos", seen);
             a.stamp = now - seen;
@@ -167,12 +180,14 @@ private:
             const double now = steadySeconds();
             if (!on_ || now < nextFetch_) continue;
             AdsbRegion r;
-            { std::lock_guard<std::mutex> lk(m_); r = region_; }
-            if (!r.valid) continue;
+            std::string rx;
+            { std::lock_guard<std::mutex> lk(m_); r = region_; rx = receiver_; }
+            if (!r.valid && rx.empty()) continue;
 
             std::string url, src;
             double interval;
-            if (r.halfDiagNm <= 240.0) {
+            if (!rx.empty()) { url = rx; src = "receiver"; interval = 1.5; }
+            else if (r.halfDiagNm <= 240.0) {
                 char b[160];
                 std::snprintf(b, sizeof b, "https://api.adsb.lol/v2/point/%.4f/%.4f/%d", r.cLat, wrap(r.cLon), (int)std::ceil(std::max(10.0, r.halfDiagNm)));
                 url = b; src = "adsb.lol"; interval = 5.0;
@@ -197,7 +212,7 @@ private:
             fails = 0;
             nextFetch_ = t + interval;
             const std::string body = readFile(tmp_);
-            std::vector<Aircraft> fresh = src == "adsb.lol" ? parseAdsbLol(body, t) : parseOpenSky(body, t);
+            std::vector<Aircraft> fresh = src == "adsb.lol" || src == "receiver" ? parseAdsbLol(body, t) : parseOpenSky(body, t);
             for (Aircraft& a : fresh) a.mil = classifyMilitary(a);
             std::lock_guard<std::mutex> lk(m_);
             for (auto& a : fresh) {
@@ -224,6 +239,7 @@ private:
     std::atomic<unsigned> version_{ 0 };
     std::atomic<double> nextFetch_{ 0 };
     AdsbRegion region_;
+    std::string receiver_;
     std::unordered_map<std::string, Aircraft> db_;
     std::string status_ = "ADS-B: waiting for data...";
 };

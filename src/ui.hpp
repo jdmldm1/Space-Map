@@ -44,6 +44,7 @@ struct Options {
     bool showClouds = true, showSpecular = true, showNightLights = true, showConst = true, showCities = true;
     bool satLEO = true, satMEO = true, satGEO = true, satHEO = true;
     int satCategory = 0;
+    int fx = 1;  // cinematic effects: 0 off, 1 cinematic, 2 intense (bloom, sun flare, tone mapping, vignette)
     bool acGround = true, acTrails = true; int acMinAlt = 0, milFilter = 0; bool tactical = false;  // milFilter: 0 all, 1 civilian only, 2 military only
     bool shipCargo = true, shipTanker = true, shipPass = true, shipFish = true, shipOther = true, shipMoving = false;
     int baseMap = 1;
@@ -58,6 +59,9 @@ struct Options {
     std::string aisNmea, aisKey;  // aisKey: the aisstream.io API key
     std::string overlays;         // comma separated keys of the extra overlays that are switched on (see overlays.hpp)
     float ovOpacity = 0.8f;
+    std::string webhook;
+    int apiPort = 0;  // 0 = the local read-only API is off; otherwise it listens on 127.0.0.1:apiPort
+    std::string adsbReceiver;  // e.g. http://192.168.1.20:8080/data/aircraft.json from your own dump1090 / readsb          // https URL that alerts are POSTed to (Discord, Slack ...); empty = off
     std::string radarNote;
 
     void reset() { *this = Options(); }
@@ -82,20 +86,24 @@ struct Options {
         I("baseMap", baseMap); F("radarOpacity", radarOpacity); B("showHints", showHints); B("vsync", vsync); B("showStatus", showStatus); B("showMissions", showMissions); B("tactical", tactical); B("showDeepSky", showDeepSky); I("missionTrails", missionTrails); I("passHours", passHours); I("passMinEl", passMinEl); I("alertLead", alertLead); B("passAlerts", passAlerts); B("osNotify", osNotify);
         if (kv.count("satCats")) { const std::string& sc = kv["satCats"]; for (int i = 0; i < 6 && i < (int)sc.size(); ++i) satCat[i] = sc[i] != '0'; }
         if (kv.count("ais_nmea")) aisNmea = kv["ais_nmea"];
+        if (kv.count("adsb_receiver")) adsbReceiver = kv["adsb_receiver"];
+        if (kv.count("fx")) fx = std::clamp(std::atoi(kv["fx"].c_str()), 0, 2);
+        if (kv.count("api_port")) apiPort = std::clamp(std::atoi(kv["api_port"].c_str()), 0, 65535);
         if (kv.count("aisstream_key")) aisKey = kv["aisstream_key"];
         if (kv.count("overlays")) overlays = kv["overlays"];
         F("ovOpacity", ovOpacity);
+        if (kv.count("webhook")) webhook = kv["webhook"];
         missionTrails = std::clamp(missionTrails, 0, 2); passHours = std::clamp(passHours, 0, 2); passMinEl = std::clamp(passMinEl, 0, 3); alertLead = std::clamp(alertLead, 0, 2); units = std::clamp(units, 0, 2); baseMap = std::clamp(baseMap, 0, 3); acMinAlt = std::clamp(acMinAlt, 0, 3); milFilter = std::clamp(milFilter, 0, 2); satCategory = std::clamp(satCategory, 0, 6);
         markerScale = std::clamp(markerScale, 0.5f, 2.5f); starBright = std::clamp(starBright, 0.4f, 2.0f); radarOpacity = std::clamp(radarOpacity, 0.2f, 1.0f); ovOpacity = std::clamp(ovOpacity, 0.2f, 1.0f);
     }
     void save() const {
         std::ofstream f(path());
-        f << "# spacemap options (edited from the Settings panel). ais_nmea=host:port adds a raw NMEA AIS feed, e.g. a local receiver.\n";
+        f << "# spacemap options (edited from the Settings panel). ais_nmea=host:port adds a raw NMEA AIS feed, e.g. a local receiver. adsb_receiver=http://host:port/data/aircraft.json uses your own ADS-B receiver.\n";
         f << "units=" << units << "\nlocalTime=" << localTime << "\nmarkerScale=" << markerScale << "\nstarBright=" << starBright << "\nshowClouds=" << showClouds << "\nshowNightLights=" << showNightLights << "\nshowConst=" << showConst << "\nshowCities=" << showCities
           << "\nshowSpecular=" << showSpecular << "\nsatLEO=" << satLEO << "\nsatMEO=" << satMEO << "\nsatGEO=" << satGEO << "\nsatHEO=" << satHEO << "\nsatCategory=" << satCategory
           << "\nacGround=" << acGround << "\nacTrails=" << acTrails << "\nacMinAlt=" << acMinAlt << "\nmilFilter=" << milFilter << "\nshipCargo=" << shipCargo << "\nshipTanker=" << shipTanker
           << "\nshipPass=" << shipPass << "\nshipFish=" << shipFish << "\nshipOther=" << shipOther << "\nshipMoving=" << shipMoving << "\nbaseMap=" << baseMap
-          << "\nradarOpacity=" << radarOpacity << "\nshowHints=" << showHints << "\nvsync=" << vsync << "\nshowStatus=" << showStatus << "\nshowMissions=" << showMissions << "\ntactical=" << tactical << "\nshowDeepSky=" << showDeepSky << "\nmissionTrails=" << missionTrails << "\npassHours=" << passHours << "\npassMinEl=" << passMinEl << "\nalertLead=" << alertLead << "\npassAlerts=" << passAlerts << "\nosNotify=" << osNotify << "\nsatCats=" << (satCat[0] ? 1 : 0) << (satCat[1] ? 1 : 0) << (satCat[2] ? 1 : 0) << (satCat[3] ? 1 : 0) << (satCat[4] ? 1 : 0) << (satCat[5] ? 1 : 0) << "\nais_nmea=" << aisNmea << "\naisstream_key=" << aisKey << "\n";
+          << "\nradarOpacity=" << radarOpacity << "\nshowHints=" << showHints << "\nvsync=" << vsync << "\nshowStatus=" << showStatus << "\nshowMissions=" << showMissions << "\ntactical=" << tactical << "\nshowDeepSky=" << showDeepSky << "\nmissionTrails=" << missionTrails << "\npassHours=" << passHours << "\npassMinEl=" << passMinEl << "\nalertLead=" << alertLead << "\npassAlerts=" << passAlerts << "\nosNotify=" << osNotify << "\nsatCats=" << (satCat[0] ? 1 : 0) << (satCat[1] ? 1 : 0) << (satCat[2] ? 1 : 0) << (satCat[3] ? 1 : 0) << (satCat[4] ? 1 : 0) << (satCat[5] ? 1 : 0) << "\nais_nmea=" << aisNmea << "\naisstream_key=" << aisKey << "\noverlays=" << overlays << "\novOpacity=" << ovOpacity << "\nwebhook=" << webhook << "\nadsb_receiver=" << adsbReceiver << "\nfx=" << fx << "\napi_port=" << apiPort << "\n";
     }
 };
 

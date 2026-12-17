@@ -35,6 +35,7 @@ namespace ov {
 enum Id { SST, AOD, SEAMARKS, RAIL,                                      // tiles (map view)
           BUOYS, NWS, NHC, GDACS, FIREBALLS, SIGMET, METAR, CABLES,      // live feeds
           BORDERS, STATES, TIMEZONES, AIRPORTS, PORTS, SITES,            // bundled datasets
+          NEO,                                                           // list feed: close-approach asteroids (a card, no map symbols)
           COUNT };
 enum Kind { Tile, Feed, Bundled };
 
@@ -60,6 +61,7 @@ inline const Def* defs() {
         { "airports", "Airports", "Natural Earth; larger airports first, more as you zoom in", Bundled },
         { "ports", "Ports", "Natural Earth; larger ports first, more as you zoom in", Bundled },
         { "sites", "Observatories, spaceports, ground stations", "Orange: spaceports. Cyan: observatories. Green: ground stations and control centres", Bundled },
+        { "neo", "Asteroid close approaches", "NASA / JPL: near-Earth objects passing within about 20 lunar distances in the next 60 days (a card on the left)", Feed },
     };
     return d;
 }
@@ -83,7 +85,7 @@ inline Geo makeGeo(double lat, double lon) {
 
 struct Pt { Geo g; int cls = 0; float val = 0; std::string label; };
 struct Ln { std::vector<Geo> v; int cls = 0; unsigned rgb = 0; bool closed = false; float u0 = 1, u1 = 0, v0 = 1, v1 = 0; std::string label; };
-struct Data { std::vector<Pt> pts; std::vector<Ln> lines; };
+struct Data { std::vector<Pt> pts; std::vector<Ln> lines; std::vector<std::pair<std::string, std::string>> rows; };
 
 inline void addLine(Data& d, const std::vector<std::pair<double, double>>& latLon, int cls, bool closed, const std::string& label, unsigned rgb = 0) {
     if (latLon.size() < 2) return;
@@ -348,6 +350,23 @@ inline void parseCables(const std::string& text, Data& d) {
     }
 }
 
+// JPL SBDB close-approach API: data rows [des, orbit_id, jd, cd, dist(au), dist_min, dist_max, v_rel, v_inf, t_sigma_f, h].
+inline void parseNeo(const std::string& text, Data& d) {
+    J root; if (!parseJson(text, root)) return;
+    const J* rows = root.get("data"); if (!rows) return;
+    for (const J& r : rows->a) {
+        if (r.t != J::Arr || r.a.size() < 11) continue;
+        auto n = [&](size_t i) { return r.a[i].t == J::Str ? std::atof(r.a[i].s.c_str()) : r.a[i].n; };
+        const double au = n(4), ld = au * 389.17, h = n(10);
+        const double diaM = 1329000.0 / std::sqrt(0.14) * std::pow(10.0, -h / 5.0);  // assumes a 14% albedo; real sizes vary by a factor of 2-3
+        std::string date = r.a[3].s;  // "2026-Dec-16 05:17"
+        if (date.size() > 5) date = date.substr(5);
+        char b[120];
+        std::snprintf(b, sizeof b, "%.1f LD  ·  %.1f km/s  ·  ~%.0f m", ld, n(7), diaM);
+        d.rows.emplace_back(r.a[0].s + "   " + date, b);
+    }
+}
+
 // NDBC latest_obs.txt: whitespace separated, "MM" = missing.
 inline void parseBuoys(const std::string& text, Data& d, double now) {
     std::istringstream in(text);
@@ -486,7 +505,7 @@ private:
     void setStatus(Id id, const std::string& s) { std::lock_guard<std::mutex> lk(m_); st_[id] = s; }
 
     static std::string countText(const char* what, const Data& d) {
-        const size_t n = d.pts.size() + (d.pts.empty() ? d.lines.size() : 0);
+        const size_t n = d.pts.size() + (d.pts.empty() ? d.lines.size() : 0) + d.rows.size();
         return std::string(what) + ": " + std::to_string(n);
     }
 
@@ -522,6 +541,7 @@ private:
                 case FIREBALLS: parseFireballs(text, *d); break;
                 case SIGMET: parseSigmet(text, *d, now); break;
                 case CABLES: parseCables(text, *d); break;
+                case NEO: parseNeo(text, *d); break;
                 default: break;
             }
             any = true;
@@ -539,6 +559,7 @@ private:
             { FIREBALLS, { "https://ssd-api.jpl.nasa.gov/fireball.api?limit=300&req-loc=true" }, 6 * 3600, 30, 0 },
             { SIGMET, { "https://aviationweather.gov/api/data/airsigmet?format=json", "https://aviationweather.gov/api/data/isigmet?format=json" }, 600, 30, 0 },
             { CABLES, { "https://www.submarinecablemap.com/api/v3/cable/cable-geo.json" }, 86400, 60, 14 },
+            { NEO, { "https://ssd-api.jpl.nasa.gov/cad.api?dist-max=0.05&date-min=now&date-max=%2B60&sort=date&limit=12" }, 6 * 3600, 30, 0 },
         };
         double next[COUNT] = {};
         double metarNext = 0; double fs = 0, fw = 0, fn = 0, fe = 0;  // the box METAR was last fetched for
@@ -583,7 +604,7 @@ private:
                     setStatus(id, std::string(defs()[i].name) + ": loading");
                     std::shared_ptr<Data> d;
                     if (fetchSpec(sp, d)) {
-                        publish(id, d, countText(id == BUOYS ? "buoys" : id == NWS ? "warnings" : id == NHC ? "cyclones" : id == GDACS ? "disaster alerts" : id == FIREBALLS ? "fireballs" : id == SIGMET ? "SIGMETs" : "cables", *d));
+                        publish(id, d, countText(id == BUOYS ? "buoys" : id == NWS ? "warnings" : id == NHC ? "cyclones" : id == GDACS ? "disaster alerts" : id == FIREBALLS ? "fireballs" : id == SIGMET ? "SIGMETs" : id == NEO ? "asteroid flybys" : "cables", *d));
                     } else { next[i] = now + 90.0; setStatus(id, std::string(defs()[i].name) + ": offline"); }
                 }
             }

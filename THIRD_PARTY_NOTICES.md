@@ -55,6 +55,8 @@ the license of Space Map's own code; follow the upstream links for the exact ter
 | [NOAA National Hurricane Center](https://www.nhc.noaa.gov) | Active tropical cyclones | Public domain |
 | [GDACS](https://www.gdacs.org) | Disaster alerts | Free for non-commercial use with attribution; see their terms |
 | [NASA / JPL CNEOS](https://cneos.jpl.nasa.gov/fireballs/) | Fireball detections | NASA open data policy |
+| [JPL Small-Body Database close-approach API](https://ssd-api.jpl.nasa.gov/doc/cad.html) | Asteroid close approaches | NASA open data policy |
+| Discord / Slack incoming webhooks | Optional alert delivery, only to a URL you paste in | Your own channel; nothing is sent unless you set one |
 | [Aviation Weather Center](https://aviationweather.gov/data/api/) | METAR airport weather and SIGMETs | Public domain |
 | [TeleGeography Submarine Cable Map](https://www.submarinecablemap.com) | Submarine cable routes | CC BY-SA 4.0; attribution required. Cached for 14 days |
 
