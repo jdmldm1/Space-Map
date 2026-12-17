@@ -294,3 +294,115 @@ void main(){
     vec3 col = mix(green, violet, smoothstep(0.50, 1.0, p) * (0.35 + 0.35 * layer));
     finalColor = vec4(col * I * night * (layer > 0.5 ? 0.55 : 0.85), 1.0);
 })";
+
+// Sun and planets for the solar-system view: one shader draws a lit sphere (or the Sun with its corona, or Saturn with its rings) into a
+// square quad around the body. kind: 0 Mercury .. 7 Neptune, 8 Sun. lightDir points toward the Sun in view space (y up).
+inline const char* FS_BODY = R"(#version 330
+uniform vec2 center; uniform float radius; uniform float scaleF; uniform float screenH;
+uniform vec3 lightDir; uniform int kind; uniform float spin; uniform float t; uniform float ringOuter;
+out vec4 finalColor;
+float hash(vec3 p){ p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float noise(vec3 x){
+    vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p){ float a = 0.5, s = 0.0; for (int i = 0; i < 5; i++) { s += a * noise(p); p = p * 2.03 + vec3(1.7, 9.2, 3.1); a *= 0.5; } return s; }
+vec3 surface(int k, vec3 sp, float lat, float lon, out float rim, out vec3 rimCol){
+    rim = 0.0; rimCol = vec3(0.4, 0.6, 1.0);
+    if (k == 0) { float n = fbm(sp * 7.0); float c = smoothstep(0.62, 0.8, fbm(sp * 16.0)); return vec3(0.56, 0.53, 0.50) * (0.6 + 0.8 * n) * (1.0 - 0.35 * c); }
+    if (k == 1) { float sw = fbm(sp * 3.0 + vec3(0.0, fbm(sp * 6.0 + t * 0.03) * 1.5, 0.0)); rim = 0.9; rimCol = vec3(1.0, 0.85, 0.5); return mix(vec3(0.95, 0.80, 0.50), vec3(0.98, 0.93, 0.72), sw); }
+    if (k == 2) {
+        float land = fbm(sp * 2.6 + 4.0);
+        vec3 ocean = mix(vec3(0.02, 0.10, 0.34), vec3(0.05, 0.28, 0.62), fbm(sp * 9.0));
+        vec3 ground = mix(vec3(0.16, 0.36, 0.14), vec3(0.50, 0.40, 0.24), smoothstep(0.55, 0.75, fbm(sp * 5.0)));
+        vec3 c = mix(ocean, ground, smoothstep(0.52, 0.58, land));
+        c = mix(c, vec3(0.92, 0.95, 1.0), smoothstep(1.05, 1.35, abs(lat)));
+        float cl = smoothstep(0.50, 0.78, fbm(sp * 5.0 + vec3(t * 0.02, 0.0, 0.0) + fbm(sp * 2.0) * 0.8));
+        rim = 1.0; rimCol = vec3(0.35, 0.60, 1.0);
+        return mix(c, vec3(0.97), cl * 0.92);
+    }
+    if (k == 3) {
+        float n = fbm(sp * 4.0); float maria = smoothstep(0.55, 0.70, fbm(sp * 2.4 + 7.0));
+        vec3 c = mix(vec3(0.74, 0.40, 0.21), vec3(0.80, 0.52, 0.30), n); c = mix(c, vec3(0.34, 0.20, 0.15), maria * 0.8);
+        c = mix(c, vec3(0.95, 0.97, 1.0), smoothstep(1.28, 1.42, abs(lat)));
+        rim = 0.35; rimCol = vec3(0.9, 0.6, 0.45); return c;
+    }
+    if (k == 4) {
+        float w = fbm(vec3(lon * 1.2, lat * 4.0, 0.0)) * 2.4;
+        float b = sin(lat * 15.0 + w) * 0.5 + 0.5;
+        vec3 c = mix(vec3(0.92, 0.85, 0.72), vec3(0.58, 0.36, 0.24), smoothstep(0.35, 0.8, b));
+        c = mix(c, vec3(0.80, 0.62, 0.45), fbm(vec3(lon * 6.0, lat * 22.0, 3.0)) * 0.5);
+        float dl = atan(sin(lon - 0.7), cos(lon - 0.7));
+        float d = length(vec2(dl * cos(lat), (lat + 0.40) * 1.9));
+        c = mix(c, vec3(0.78, 0.30, 0.18), smoothstep(0.30, 0.10, d) * 0.85);   // the Great Red Spot
+        rim = 0.25; rimCol = vec3(0.9, 0.8, 0.65); return c;
+    }
+    if (k == 5) {
+        float w = fbm(vec3(lon * 1.0, lat * 3.0, 5.0)) * 1.2;
+        float b = sin(lat * 20.0 + w) * 0.5 + 0.5;
+        rim = 0.25; rimCol = vec3(0.95, 0.85, 0.6);
+        return mix(vec3(0.86, 0.76, 0.52), vec3(0.95, 0.88, 0.68), b) * (0.92 + 0.12 * fbm(vec3(lon * 5.0, lat * 18.0, 1.0)));
+    }
+    if (k == 6) { float b = sin(lat * 9.0 + fbm(sp * 3.0)) * 0.5 + 0.5; rim = 0.7; rimCol = vec3(0.5, 0.95, 1.0); return mix(vec3(0.55, 0.82, 0.88), vec3(0.64, 0.90, 0.93), b); }
+    float w = fbm(vec3(lon * 1.5, lat * 5.0, 9.0)) * 1.6;
+    vec3 c = mix(vec3(0.13, 0.24, 0.78), vec3(0.24, 0.42, 0.92), sin(lat * 12.0 + w) * 0.5 + 0.5);
+    float dl = atan(sin(lon - 1.2), cos(lon - 1.2)); c = mix(c, vec3(0.05, 0.10, 0.45), smoothstep(0.32, 0.12, length(vec2(dl * cos(lat), (lat + 0.30) * 2.0))) * 0.8);
+    c += vec3(0.6) * smoothstep(0.66, 0.85, fbm(vec3(lon * 3.0, lat * 26.0, 4.0))) * 0.35;
+    rim = 0.8; rimCol = vec3(0.4, 0.6, 1.0); return c;
+}
+void main(){
+    vec2 f = gl_FragCoord.xy / scaleF; f.y = screenH - f.y;
+    vec2 p = (f - center) / radius; p.y = -p.y;
+    float rho = length(p), aa = 1.5 / max(radius, 1.0);
+    if (kind == 8) {                                                   // the Sun
+        float ang = atan(p.y, p.x);
+        if (rho >= 1.0) {
+            float e = rho - 1.0;
+            float fade = 1.0 - smoothstep(2.6, 4.3, rho);
+            float glow = (exp(-e * 4.5) * 0.50 + exp(-e * 16.0) * 0.55) * fade;
+            float streak = pow(noise(vec3(cos(ang) * 2.5, sin(ang) * 2.5, t * 0.04)), 2.0) * exp(-e * 2.6) * 0.75 * fade;
+            float a = clamp(glow + streak, 0.0, 1.0);
+            finalColor = vec4(vec3(1.0, 0.74, 0.40) * (glow + streak * 0.9), a);
+            return;
+        }
+        vec3 n = vec3(p, sqrt(max(1.0 - rho * rho, 0.0)));
+        float lat = asin(clamp(n.y, -1.0, 1.0)), lon = atan(n.x, n.z) + spin;
+        vec3 sp = vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
+        float mu = n.z;
+        float gran = fbm(sp * 22.0 + t * 0.05);
+        float cells = fbm(sp * 55.0 - t * 0.08);
+        float spots = smoothstep(0.70, 0.78, fbm(sp * 3.2 + 11.0)) * smoothstep(0.65, 0.2, abs(lat));
+        float fac = smoothstep(0.35, 0.0, mu) * fbm(sp * 12.0) * 0.5;
+        vec3 col = mix(vec3(1.0, 0.36, 0.06), vec3(1.0, 0.93, 0.70), pow(mu, 0.55));
+        col *= (0.80 + 0.30 * gran + 0.10 * cells) * (1.0 - 0.72 * spots) + fac;
+        finalColor = vec4(col * 0.92, 1.0);
+        return;
+    }
+    float extent = ringOuter > 0.0 ? ringOuter : 1.0;
+    bool ring = false; float ringA = 0.0; vec3 ringC = vec3(0.85, 0.78, 0.62); bool front = p.y < 0.0;
+    if (ringOuter > 0.0) {
+        float R = length(vec2(p.x, p.y / 0.38));
+        if (R > 1.25 && R < ringOuter) {
+            ring = true;
+            ringA = R < 1.5 ? 0.22 : R < 1.92 ? (0.72 + 0.22 * sin(R * 95.0)) : R < 2.02 ? 0.04 : R < 2.20 ? 0.55 : R < 2.23 ? 0.14 : 0.50;
+            ringC *= 0.85 + 0.2 * noise(vec3(R * 60.0, 1.0, 2.0));
+            ringC *= 0.55 + 0.45 * clamp(abs(lightDir.z) * 0.5 + 0.6, 0.0, 1.0);
+        }
+    }
+    if (rho > 1.0 + aa) { if (ring && ringA > 0.0) finalColor = vec4(ringC, ringA); else discard; return; }
+    vec3 n = vec3(p, sqrt(max(1.0 - rho * rho, 0.0)));
+    float lat = asin(clamp(n.y, -1.0, 1.0)), lon = atan(n.x, n.z) + spin;
+    vec3 sp = vec3(cos(lat) * sin(lon), sin(lat), cos(lat) * cos(lon));
+    float rim; vec3 rimCol;
+    vec3 base = surface(kind, sp, lat, lon, rim, rimCol);
+    float d = dot(n, normalize(lightDir));
+    float lit = smoothstep(-0.06, 0.28, d);
+    vec3 col = base * (0.025 + max(d, 0.0) * 1.15);
+    float r = pow(1.0 - n.z, 3.0);
+    col += rimCol * r * rim * (0.15 + 0.85 * lit) * 0.7;
+    col += vec3(0.5, 0.2, 0.08) * exp(-pow(d / 0.12, 2.0)) * 0.10 * rim;     // warm light at the terminator
+    float cover = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, rho);
+    if (ring && front && ringA > 0.0) { col = mix(col, ringC, ringA); cover = max(cover, ringA); }
+    finalColor = vec4(col, cover);
+})";

@@ -116,6 +116,9 @@ int main(int argc, char** argv) {
     const int brightTexelLoc = GetShaderLocation(brightSh, "texel"), blurDirLoc = GetShaderLocation(blurSh, "dir");
     const int fxBloomALoc = GetShaderLocation(fxSh, "bloomA"), fxBloomBLoc = GetShaderLocation(fxSh, "bloomB"), fxResLoc = GetShaderLocation(fxSh, "res"), fxBloomAmtLoc = GetShaderLocation(fxSh, "bloomAmt");
     const int fxVignetteLoc = GetShaderLocation(fxSh, "vignette"), fxSunPosLoc = GetShaderLocation(fxSh, "sunPos"), fxSunAmtLoc = GetShaderLocation(fxSh, "sunAmt"), fxAaLoc = GetShaderLocation(fxSh, "aa");
+    Shader bodySh = LoadShaderFromMemory(nullptr, FS_BODY);
+    const int bodyCenterLoc = GetShaderLocation(bodySh, "center"), bodyRadiusLoc = GetShaderLocation(bodySh, "radius"), bodyScaleLoc = GetShaderLocation(bodySh, "scaleF"), bodyScreenHLoc = GetShaderLocation(bodySh, "screenH");
+    const int bodyLightLoc = GetShaderLocation(bodySh, "lightDir"), bodyKindLoc = GetShaderLocation(bodySh, "kind"), bodySpinLoc = GetShaderLocation(bodySh, "spin"), bodyTimeLoc = GetShaderLocation(bodySh, "t"), bodyRingLoc = GetShaderLocation(bodySh, "ringOuter");
     Shader mwSh = LoadShaderFromMemory(nullptr, FS_MILKYWAY);
     const int mwFwdLoc = GetShaderLocation(mwSh, "camFwd"), mwRightLoc = GetShaderLocation(mwSh, "camRight"), mwUpLoc = GetShaderLocation(mwSh, "camUp"), mwTanLoc = GetShaderLocation(mwSh, "tanHalf");
     const int mwResLoc = GetShaderLocation(mwSh, "res"), mwCentreLoc = GetShaderLocation(mwSh, "galCentre"), mwPoleLoc = GetShaderLocation(mwSh, "galPole"), mwE90Loc = GetShaderLocation(mwSh, "galE90"), mwAmtLoc = GetShaderLocation(mwSh, "amt");
@@ -1501,6 +1504,13 @@ int main(int argc, char** argv) {
                 atT(43.5, [&]() { overlaysOpen = false; setOverlay(ov::NEO, false); decayOn = false; fences.zones.clear(); saveFences(); });
             }
             if (scenario == "cine2") { atT(0.5, [&]() { opts.showHints = false; cineStartTour(1); }); shotT(5.0, "d_sun"); shotT(20.0, "d_mars"); shotT(33.0, "d_jup"); atT(36.0, [&]() { cineStop(); }); }
+            if (scenario == "bodies") {  // the shaded Sun and planets in the solar-system view
+                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Solar); opts.showMissions = false; paused = true; opts.fx = 1; timeScale = 1.0; selBody = BODY_SUN; followBody = true; focus(BODY_SUN); solarCam.goal = 0.05; });
+                shotT(3.0, "b_sun");
+                static const char* bodyShots[8] = { "b_p0", "b_p1", "b_p2", "b_p3", "b_p4", "b_p5", "b_p6", "b_p7" };
+                for (int i = 0; i < 8; ++i) { atT(3.2 + i * 2.2, [&, i]() { focus(i); solarCam.goal = std::max(0.002, PLANETS[i].radiusKm / AU_KM * 7.0); }); shotT(4.6 + i * 2.2, bodyShots[i]); }
+                atT(22.0, [&]() { opts.showMissions = true; });
+            }
             if (scenario == "aurora") {  // the aurora shells seen from the night side over northern Canada
                 atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); selected = -1; follow = false; paused = true; opts.fx = 1; simTime = utcToUnix(2026, 12, 17, 6, 40, 0); auroraOn = true; hazards.setAurora(true); faceGlobeTowards(66.0, -100.0); pitch = 0.75f; dist = distGoal = 13.0f; });
                 atT(12.0, [&]() { faceGlobeTowards(74.0, -100.0); dist = distGoal = 10.0f; }); shotT(14.0, "a1");
@@ -2929,6 +2939,21 @@ int main(int argc, char** argv) {
         }
     };
 
+    // A sphere (kind 0..7), or the Sun (8), drawn per pixel into a square around its screen position.
+    auto drawBodyDisc = [&](int kind, Vector2 s, float r, Vector3 lightView, float ringOuter) {
+        const bool inTarget = opts.fx > 0 && mode != Mode::Map;
+        const float scaleF = inTarget ? 1.0f : (float)GetRenderWidth() / screenWidth, tt = (float)GetTime();
+        const float spin = tt * 0.05f * ((kind == 1 || kind == 6) ? -1.0f : 1.0f) + kind * 1.3f;
+        const int k = kind;
+        SetShaderValue(bodySh, bodyCenterLoc, &s, SHADER_UNIFORM_VEC2); SetShaderValue(bodySh, bodyRadiusLoc, &r, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(bodySh, bodyScaleLoc, &scaleF, SHADER_UNIFORM_FLOAT); SetShaderValue(bodySh, bodyScreenHLoc, &screenHeight, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(bodySh, bodyLightLoc, &lightView, SHADER_UNIFORM_VEC3); SetShaderValue(bodySh, bodyKindLoc, &k, SHADER_UNIFORM_INT);
+        SetShaderValue(bodySh, bodySpinLoc, &spin, SHADER_UNIFORM_FLOAT); SetShaderValue(bodySh, bodyTimeLoc, &tt, SHADER_UNIFORM_FLOAT); SetShaderValue(bodySh, bodyRingLoc, &ringOuter, SHADER_UNIFORM_FLOAT);
+        const float extent = kind == 8 ? r * 4.4f : r * std::max(1.15f, ringOuter) + 4.0f;
+        BeginShaderMode(bodySh);
+        DrawRectangle((int)(s.x - extent), (int)(s.y - extent), (int)(2.0f * extent) + 1, (int)(2.0f * extent) + 1, WHITE);
+        EndShaderMode();
+    };
     auto drawSolarSystemScene = [&]() {
         drawStarBackdrop(cam.position);
         const double T = (simTime / 86400.0 - 10957.5) / 36525.0;
@@ -3024,8 +3049,11 @@ int main(int argc, char** argv) {
         {
             const Vector2 s = bodyScr[BODY_SUN];
             const float r = (float)std::max(4.0, SUN_RADIUS_KM / AU_KM * pxPerAU);
-            DrawCircleGradient((int)s.x, (int)s.y, r * 5.0f + 20.0f, Fade({ 255, 220, 140, 255 }, 0.55f), BLANK);
-            DrawCircle((int)s.x, (int)s.y, r, { 255, 245, 210, 255 });
+            if (r >= 6.0f) drawBodyDisc(8, s, r, { 0, 0, 1 }, 0.0f);
+            else {
+                DrawCircleGradient((int)s.x, (int)s.y, r * 5.0f + 20.0f, Fade({ 255, 220, 140, 255 }, 0.55f), BLANK);
+                DrawCircle((int)s.x, (int)s.y, r, { 255, 245, 210, 255 });
+            }
         }
 
         for (int i = 0; i < NPLANETS + 1; ++i) {
@@ -3036,7 +3064,11 @@ int main(int argc, char** argv) {
             const float rTrue = halleyB ? 0.0f : (float)(PLANETS[i].radiusKm / AU_KM * pxPerAU);
             const float r = std::max(halleyB ? 2.5f : 3.0f, rTrue);
             if (halleyB) { DrawCircleV(s, r, c); }
-            else {
+            else if (r >= 5.0f) {
+                const Vector3 pw = solarRelativePosition(bodyPos[i]), sw = solarRelativePosition(bodyPos[BODY_SUN]);
+                const Vector3 L = Vector3Normalize(Vector3Subtract(sw, pw)), right = Vector3Normalize(Vector3CrossProduct(fwd, cam.up)), upv = Vector3CrossProduct(right, fwd);
+                drawBodyDisc(i, s, r, { Vector3DotProduct(L, right), Vector3DotProduct(L, upv), -Vector3DotProduct(L, fwd) }, i == 5 ? 2.3f : 0.0f);
+            } else {
                 DrawCircleV(s, r, c);
                 DrawCircleV({ s.x + r * 0.28f, s.y + r * 0.28f }, r * 0.72f, Fade(BLACK, 0.28f));
                 if (i == 3 && r >= 3.5f) {
