@@ -15,7 +15,7 @@ inline const char* FS_EARTH = R"(#version 330
 in vec2 uv; in vec3 nrm; in vec3 wpos;
 uniform sampler2D texture0; uniform vec3 sunDir; uniform vec3 viewPos; uniform vec3 sunObj;
 uniform float cloudT; uniform float cloudAmt; uniform float specAmt; uniform float tm;
-uniform sampler2D texture2; uniform float reliefAmt;
+uniform sampler2D texture2; uniform float reliefAmt; uniform float dayPx; uniform float nightPx;
 uniform sampler2D texture1; uniform float nightAmt;
 out vec4 finalColor;
 float hash(vec3 p){ p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
@@ -31,11 +31,19 @@ void main(){
     float d = dot(N, sunDir);
     float day = smoothstep(-0.12, 0.25, d);
     vec3 tex = texture(texture0, uv).rgb;
+    float fwUv = fwidth(uv.x);
+    float dDay = 1.0 - smoothstep(0.15, 1.0, fwUv * dayPx);          // how far the day map is magnified beyond its own pixels (0 = sharp, 1 = very blurry)
+    float dNight = 1.0 - smoothstep(0.15, 1.0, fwUv * nightPx);
     float water = smoothstep(0.015, 0.07, tex.b - max(tex.r * 1.05, tex.g * 0.95));
     float lum = dot(tex, vec3(0.299, 0.587, 0.114));
     tex = mix(vec3(lum), tex, 1.18);
     float lon = (uv.x - 0.5) * 6.2831853, lat = (0.5 - uv.y) * 3.1415927;
     vec3 sp = vec3(cos(lat) * cos(lon), sin(lat), -cos(lat) * sin(lon));
+    if (dDay > 0.01) {                                                 // fine procedural grain where the imagery has run out of pixels
+        float f0 = dayPx * 0.25;
+        float dn = 0.55 * noise(sp * f0) + 0.30 * noise(sp * f0 * 2.7 + 5.1) + 0.15 * noise(sp * f0 * 7.3 + 9.7);
+        tex *= 1.0 + (dn - 0.5) * mix(0.40, 0.10, water) * dDay;
+    }
     float cl = 0.0, shadow = 0.0;
     if (cloudAmt > 0.0) {
         cl = clouds(sp) * cloudAmt;
@@ -72,7 +80,12 @@ void main(){
     float glint = (pow(max(dot(Nw, H), 0.0), 220.0) * 0.9 + pow(max(dot(N, H), 0.0), 28.0) * 0.10) * specAmt * water * (1.0 - cl);
     lit += vec3(1.0, 0.93, 0.80) * glint * 0.85 * day;
     float ll = dot(texture(texture1, uv).rgb, vec3(0.30, 0.59, 0.11));
-    ll *= 0.86 + 0.28 * noise(sp * 420.0 + vec3(tm * 1.5));                                        // city lights shimmer
+    ll *= 0.86 + 0.28 * noise(sp * 420.0 + vec3(tm * 1.5));
+    if (dNight > 0.01) {                                               // magnified city lights break up into individual points instead of blocky blobs
+        float fn = nightPx * 0.55;
+        float sparkle = 0.25 + 1.5 * pow(noise(sp * fn), 1.6) * (0.6 + 0.8 * noise(sp * fn * 2.9 + 3.3));
+        ll *= mix(1.0, sparkle, dNight * smoothstep(0.05, 0.5, ll));
+    }                                        // city lights shimmer
     vec3 night = tex * vec3(0.075, 0.095, 0.16) + vec3(1.0, 0.74, 0.42) * pow(ll, 0.85) * 2.1 * nightAmt * (1.0 - cl * 0.9);
     float storm = smoothstep(0.62, 0.9, cl) * (1.0 - day);                                         // lightning flickering inside night-side storm clouds
     vec3 cell = floor(sp * 70.0); float tick = floor(tm * 4.0);

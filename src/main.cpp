@@ -995,6 +995,12 @@ int main(int argc, char** argv) {
         return false;
     };
 
+    auto setEarthTexelSizes = [&]() {
+        const float dpx = (float)earthTex.width, npx = (float)std::max(1, nightTex.width <= 1 ? earthTex.width : nightTex.width);
+        SetShaderValue(earthSh, GetShaderLocation(earthSh, "dayPx"), &dpx, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(earthSh, GetShaderLocation(earthSh, "nightPx"), &npx, SHADER_UNIFORM_FLOAT);
+    };
+    setEarthTexelSizes();
     auto swapInHighResolutionEarth = [&]() {
         if (imagery.dayReady() && !hdDay) {
             hdDay = true;
@@ -1006,6 +1012,7 @@ int main(int argc, char** argv) {
                 earthTex = t;
                 SetMaterialTexture(&earthModel.materials[0], MATERIAL_MAP_DIFFUSE, earthTex);
                 TraceLog(LOG_INFO, "Earth: HD day map %dx%d", t.width, t.height);
+                setEarthTexelSizes();
             }
         }
         if (imagery.nightReady() && !hdNight) {
@@ -1018,6 +1025,7 @@ int main(int argc, char** argv) {
                 nightTex = t;
                 SetMaterialTexture(&earthModel.materials[0], MATERIAL_MAP_SPECULAR, nightTex);
                 TraceLog(LOG_INFO, "Earth: city-lights map %dx%d", t.width, t.height);
+                setEarthTexelSizes();
             }
         }
         nightAmt = (hdNight && opts.showNightLights) ? 1.0f : 0.0f;
@@ -1514,11 +1522,12 @@ int main(int argc, char** argv) {
                 atT(43.5, [&]() { overlaysOpen = false; setOverlay(ov::NEO, false); decayOn = false; fences.zones.clear(); saveFences(); });
             }
             if (scenario == "cine2") { atT(0.5, [&]() { opts.showHints = false; cineStartTour(1); }); shotT(5.0, "d_sun"); shotT(20.0, "d_mars"); shotT(33.0, "d_jup"); atT(36.0, [&]() { cineStop(); }); }
-            if (scenario == "earth") {  // the selected satellite's trail
-                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); follow = false; paused = true; opts.fx = 1; simTime = utcToUnix(2026, 12, 17, 15, 0, 0); for (size_t i = 0; i < entities.size(); ++i) if (entities[i].name.find("ISS (ZARYA)") != std::string::npos) { selected = (int)i; break; } });
-                atT(1.5, [&]() { follow = true; pitch = 0.35f; dist = distGoal = 6.6f; }); shotT(8.0, "e1");
-                atT(8.2, [&]() { dist = distGoal = 7.6f; pitch = 0.6f; }); shotT(14.0, "e2");
-                atT(14.2, [&]() { selected = -1; follow = false; });
+            if (scenario == "earth") {  // close-up detail: day, day with the grain switched off for comparison, and night
+                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); selected = -1; follow = false; paused = true; opts.fx = 1; simTime = utcToUnix(2026, 12, 17, 11, 0, 0); });
+                atT(1.5, [&]() { faceGlobeTowards(45.5, 9.5); pitch = 0.0f; });
+                atT(3.0, [&]() { dist = distGoal = 6.9f; selected = -1; }); shotT(11.0, "e1");
+                atT(11.2, [&]() { const float one = 1.0f; SetShaderValue(earthSh, GetShaderLocation(earthSh, "dayPx"), &one, SHADER_UNIFORM_FLOAT); SetShaderValue(earthSh, GetShaderLocation(earthSh, "nightPx"), &one, SHADER_UNIFORM_FLOAT); }); shotT(12.5, "e2_off");
+                atT(12.7, [&]() { setEarthTexelSizes(); simTime = utcToUnix(2026, 12, 17, 22, 0, 0); }); atT(13.7, [&]() { faceGlobeTowards(45.5, 9.5); dist = distGoal = 6.9f; selected = -1; }); shotT(20.0, "e3");
             }
             if (scenario == "bodies") {  // the shaded Sun and planets in the solar-system view
                 atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Solar); opts.showMissions = false; paused = true; opts.fx = 1; timeScale = 1.0; selBody = BODY_SUN; followBody = true; focus(BODY_SUN); solarCam.goal = 0.05; });
