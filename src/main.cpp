@@ -19,6 +19,7 @@
 
 #include "adsb.hpp"
 #include "api_server.hpp"
+#include "audio_fx.hpp"
 #include "skytonight.hpp"
 #include "apisnap.hpp"
 #include "catalog.hpp"
@@ -28,8 +29,11 @@
 #include "formatting.hpp"
 #include "alerts.hpp"
 #include "deepsky.hpp"
+#include "dsn.hpp"
 #include "eclipses.hpp"
+#include "exoplanets.hpp"
 #include "galaxy.hpp"
+#include "globe_tiles.hpp"
 #include "hazards.hpp"
 #include "overlays.hpp"
 #include "conjunction.hpp"
@@ -47,14 +51,19 @@
 #include "orbit.hpp"
 #include "paths.hpp"
 #include "render.hpp"
+#include "sandbox.hpp"
 #include "shaders.hpp"
+#include "sky_fx.hpp"
 #include "solar.hpp"
+#include "solar_3d.hpp"
+#include "space_fx.hpp"
 #include "thread_pool.hpp"
 #include "tiles.hpp"
 #include "tle_update.hpp"
 #include "ui.hpp"
 #include "views.hpp"
 #include "weather.hpp"
+#include "weather_fx.hpp"
 #include "world_data.hpp"
 
 static void traceFilter(int level, const char* text, va_list args) {
@@ -126,13 +135,35 @@ int main(int argc, char** argv) {
     Shader mapNightSh = LoadShaderFromMemory(VS2D, FS_NIGHT_OVERLAY);
     const int mapNightSunLoc = GetShaderLocation(mapNightSh, "sunEcef"), mapNightCenterLoc = GetShaderLocation(mapNightSh, "center"), mapNightSpanLoc = GetShaderLocation(mapNightSh, "span");
     RenderTexture2D miniGlobeTex = LoadRenderTexture(140, 140);
+    RenderTexture2D earthCamTex = LoadRenderTexture(320, 200);
+    int earthCamMode = 0; // 0 = Nadir EarthCam, 1 = 3D Chase Cam
+    Shader skySh = LoadShaderFromMemory(nullptr, FS_SKY);
+    const int skyFwdLoc = GetShaderLocation(skySh, "camFwd"), skyRightLoc = GetShaderLocation(skySh, "camRight"), skyUpLoc = GetShaderLocation(skySh, "camUp");
+    const int skyTanLoc = GetShaderLocation(skySh, "tanHalf"), skyResLoc = GetShaderLocation(skySh, "res"), skySunLoc = GetShaderLocation(skySh, "sunDir"), skyExpLoc = GetShaderLocation(skySh, "skyExposure");
+    Shader trailSh = LoadShaderFromMemory(nullptr, FS_TRAIL_BLEND);
+    const int trailPrevLoc = GetShaderLocation(trailSh, "prevTex"), trailDecayLoc = GetShaderLocation(trailSh, "decay");
+    RenderTexture2D trailA{}, trailB{};
+    Mode lastTrailMode = Mode::Globe;
+    sky_fx::TerrainHorizon terrainHorizon;
+    weather_fx::WindStreamlines windStreams;
+    sandbox::OrbitalSandbox orbSandbox;
+    audio_fx::SpatialAudio spatialAudio;
+    spatialAudio.setEnabled(opts.audioOn);
+    struct CamKeyframe { Mode m; float yaw, pitch, dist; double u, v, w, t; };
+    std::vector<CamKeyframe> camKeyframes;
+    bool kfPlaying = false;
+    float kfTime = 0.0f;
     Shader tileSh = LoadShaderFromMemory(VS2DC, FS_TILE);
     const int tileDarkLoc = GetShaderLocation(tileSh, "dark");
     const int mapSunDirLoc = GetShaderLocation(mapSh, "sunEcef"), mapCenterLoc = GetShaderLocation(mapSh, "center"), mapSpanLoc = GetShaderLocation(mapSh, "span");
     int earthSunDirLoc = GetShaderLocation(earthSh, "sunDir"), earthViewPosLoc = GetShaderLocation(earthSh, "viewPos");
     const int earthSunObjectLoc = GetShaderLocation(earthSh, "sunObj"), earthCloudTimeLoc = GetShaderLocation(earthSh, "cloudT"), earthTmLoc = GetShaderLocation(earthSh, "tm"), earthCloudAmountLoc = GetShaderLocation(earthSh, "cloudAmt"), earthSpecularLoc = GetShaderLocation(earthSh, "specAmt");
+    const int earthMoonPosLoc = GetShaderLocation(earthSh, "moonPos"), earthEclipseOnLoc = GetShaderLocation(earthSh, "eclipseOn");
+    Shader globeTileSh = LoadShaderFromMemory(VS, FS_GLOBE_TILE);
+    const int globeTileSunLoc = GetShaderLocation(globeTileSh, "sunDir"), globeTileAlphaLoc = GetShaderLocation(globeTileSh, "tileAlpha"), globeTileDarkLoc = GetShaderLocation(globeTileSh, "darkMode");
+    globe_tiles::GlobeTileRenderer globeTileRenderer;
     int atmosphereSunDirLoc = GetShaderLocation(atmoSh, "sunDir"), atmosphereViewPosLoc = GetShaderLocation(atmoSh, "viewPos"), atmospherePlanetRLoc = GetShaderLocation(atmoSh, "planetR");
-    int moonSunDirLoc = GetShaderLocation(moonSh, "sunDir");
+    int moonSunDirLoc = GetShaderLocation(moonSh, "sunDir"), moonEarthPosLoc = GetShaderLocation(moonSh, "earthPos"), moonEarthRLoc = GetShaderLocation(moonSh, "earthR");
 
     Texture2D earthTex = loadEarthTexture();
     GenTextureMipmaps(&earthTex);
@@ -175,6 +206,7 @@ int main(int argc, char** argv) {
     for (Model* m : { &auroraLow, &auroraHigh }) { m->materials[0].shader = auroraSh; SetMaterialTexture(&m->materials[0], MATERIAL_MAP_DIFFUSE, auroraTex); }
     Shader cirrusSh = LoadShaderFromMemory(VS, FS_CIRRUS);
     const int cirrusSunLoc = GetShaderLocation(cirrusSh, "sunDir"), cirrusViewLoc = GetShaderLocation(cirrusSh, "viewPos"), cirrusTimeLoc = GetShaderLocation(cirrusSh, "cloudT");
+    const int cirrusMoonPosLoc = GetShaderLocation(cirrusSh, "moonPos"), cirrusEclipseOnLoc = GetShaderLocation(cirrusSh, "eclipseOn");
     Model cirrusModel = LoadModelFromMesh(makeSphere(earthR * 1.013f, 64, 128));
     cirrusModel.materials[0].shader = cirrusSh;
     Model moonModel = LoadModelFromMesh(makeSphere(1.7374f, 32, 64));
@@ -221,6 +253,11 @@ int main(int argc, char** argv) {
     WeatherFeed wx(appDir);
     wx.start();
     HazardFeed hazards(appDir);
+    DsnFeed dsnFeed(paths::dataPath("dsn_tmp.xml"));
+    dsnFeed.start();
+    dsnFeed.setEnabled(opts.showDsn);
+    std::vector<DsnLink> dsnLinks;
+    unsigned dsnVer = ~0u;
     InfoLookup infoLookup(paths::dataPath("info/"));
     std::map<std::string, Texture2D> infoTextures;
     InfoCard routeCard;  // the selected aircraft's route, when it plausibly fits; drawn as a line on the map
@@ -462,6 +499,7 @@ int main(int argc, char** argv) {
         }
         if (m == Mode::Sky && !skyInit) { skyInit = true; skyAz = (float)PI; skyEl = 0.6f; skyFov = 110.0f; }
     };
+    setMode(Mode::Map);
     auto focus = [&](int idx) {
         if (mode == Mode::Solar) {
             selBody = idx; followBody = true;
@@ -1827,11 +1865,19 @@ int main(int argc, char** argv) {
         wheelDelta = (searching || ui.overUi) ? 0.0f : GetMouseWheelMove();
         if (mode == Mode::Globe) {
             applyOrbitDrag(yaw, pitch, yawV, pitchV);
-            const float minDist = follow ? 0.03f : earthR + 0.4f;
-            if (wheelDelta != 0.0f) distGoal *= std::pow(0.9f, wheelDelta);
-            distGoal = Clamp(distGoal, minDist, 1200.0f);
+            if (follow) {
+                if (wheelDelta != 0.0f) distGoal *= std::pow(0.9f, wheelDelta);
+                distGoal = Clamp(distGoal, 0.025f, 1200.0f);
+            } else {
+                const float minAlt = opts.seamlessGlobe ? 0.04f : 0.4f;
+                float altGoal = std::max(0.001f, distGoal - earthR);
+                if (wheelDelta != 0.0f) altGoal *= std::pow(0.85f, wheelDelta);
+                altGoal = Clamp(altGoal, minAlt, 1200.0f - earthR);
+                distGoal = earthR + altGoal;
+                const float handoffAlt = opts.seamlessGlobe ? 0.25f : 0.55f;
+                if (wheelDelta > 0.0f && distGoal <= earthR + handoffAlt) switchGlobeToMap();
+            }
             dist += (distGoal - dist) * (1.0f - std::exp(-14.0f * frameSeconds));
-            if (wheelDelta > 0.0f && !follow && distGoal <= earthR + 0.55f) switchGlobeToMap();
         } else if (mode == Mode::Solar) {
             applyOrbitDrag(solarCam.yaw, solarCam.pitch, solarCam.yawV, solarCam.pitchV);
             if (wheelDelta != 0.0f) solarCam.goal *= std::pow(0.88, wheelDelta);
@@ -1959,7 +2005,8 @@ int main(int argc, char** argv) {
             if (selected >= 0 && follow) lastGoal = entities[selected].pos;
             followBlend = Clamp(followBlend + (follow ? 1.0f : -1.0f) * frameSeconds * 2.5f, 0.0f, 1.0f);
             camTarget = Vector3Scale(lastGoal, followBlend * followBlend * (3.0f - 2.0f * followBlend));
-            nearP = Clamp(dist * 0.003f, 0.002f, 0.05f);
+            const float surfClearance = follow ? dist : std::max(0.005f, dist - earthR);
+            nearP = Clamp(surfClearance * 0.12f, 0.001f, 0.05f);
             applyCamera(Vector3Add(camTarget, { dist * std::cos(pitch) * std::sin(yaw), dist * std::sin(pitch), dist * std::cos(pitch) * std::cos(yaw) }), camTarget, nearP, 3000.0);
             fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
             SetShaderValue(earthSh, earthSunDirLoc, &sunSceneDirection, SHADER_UNIFORM_VEC3);
@@ -1968,6 +2015,7 @@ int main(int argc, char** argv) {
             SetShaderValue(atmoSh, atmosphereViewPosLoc, &cam.position, SHADER_UNIFORM_VEC3);
             SetShaderValue(atmoSh, atmospherePlanetRLoc, &earthR, SHADER_UNIFORM_FLOAT);
             SetShaderValue(moonSh, moonSunDirLoc, &sunSceneDirection, SHADER_UNIFORM_VEC3);
+            { const Vector3 ez{ 0, 0, 0 }; SetShaderValue(moonSh, moonEarthPosLoc, &ez, SHADER_UNIFORM_VEC3); SetShaderValue(moonSh, moonEarthRLoc, &earthR, SHADER_UNIFORM_FLOAT); }
             {
                 const Vector3 so = Vector3Normalize(Vector3{ (float)sunDirectionEarthFixed.x, (float)sunDirectionEarthFixed.z, (float)-sunDirectionEarthFixed.y });
                 const float cT = (float)std::fmod(simTime / 86400.0 * 0.9, 500.0), cA = opts.showClouds ? 1.0f : 0.0f, sp = opts.showSpecular ? 1.0f : 0.0f;
@@ -1980,6 +2028,11 @@ int main(int argc, char** argv) {
                 SetShaderValue(earthSh, earthCloudAmountLoc, &cA, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(earthSh, earthSpecularLoc, &sp, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(earthSh, earthNightLightsLoc, &nightAmt, SHADER_UNIFORM_FLOAT);
+                const float eclOn = Vector3DotProduct(Vector3Normalize(moonScenePosition), Vector3Normalize(sunSceneDirection)) > 0.90f ? 1.0f : 0.0f;
+                SetShaderValue(earthSh, earthMoonPosLoc, &moonScenePosition, SHADER_UNIFORM_VEC3);
+                SetShaderValue(earthSh, earthEclipseOnLoc, &eclOn, SHADER_UNIFORM_FLOAT);
+                SetShaderValue(cirrusSh, cirrusMoonPosLoc, &moonScenePosition, SHADER_UNIFORM_VEC3);
+                SetShaderValue(cirrusSh, cirrusEclipseOnLoc, &eclOn, SHADER_UNIFORM_FLOAT);
             }
         } else if (mode == Mode::Solar) {
             const double T = (simTime / 86400.0 - 10957.5) / 36525.0;
@@ -2248,6 +2301,14 @@ int main(int argc, char** argv) {
         rlSetClipPlanes(nearP, 3000.0);
         BeginMode3D(cam);
         DrawModel(earthModel, { 0, 0, 0 }, 1.0f, WHITE);
+        if (opts.seamlessGlobe && dist < earthR + 1.5f && !follow) {
+            if (!tilesStarted) { tiles.start(); tilesStarted = true; }
+            tiles.beginFrame((unsigned)frame);
+            const int gLayer = opts.baseMap == 3 && modisLayer >= 0 ? modisLayer : osmLayer;
+            globeTileRenderer.draw(tiles, gLayer, opts.baseMap == 1, globeTileSh, globeTileSunLoc, globeTileAlphaLoc, globeTileDarkLoc,
+                                   sunSceneDirection, cam.position, cam.target, earthR, earthRotationAngle, 1.0f);
+            tiles.evict();
+        }
         DrawModel(moonModel, { 0, 0, 0 }, 1.0f, WHITE);
         for (size_t i = 0; i < entities.size(); ++i) {
             const Entity& e = entities[i];
@@ -2330,10 +2391,26 @@ int main(int argc, char** argv) {
             const float d = Vector3Distance(cam.position, e.pos);
             if (d < 4.0f) {
                 const Vector3 velocity = Vector3Subtract(toRender(e.orbit.positionAt(simTime + 5.0)), toRender(e.orbit.positionAt(simTime)));
-                drawSpacecraftModel(modelKindFor(e.name, e.cat, e.kind == Kind::Ship, e.oclass), spacecraftFrame(e.pos, velocity), d * 0.07f, e.color);
+                drawSpacecraftModel(modelKindFor(e.name, e.cat, e.kind == Kind::Ship, e.oclass), spacecraftFrame(e.pos, velocity), d * 0.07f, e.color, (float)GetTime());
                 selectedModelShown = true;
             }
         }
+        if (opts.showSwaths) space_fx::drawSatelliteSwathsAndISL(entities, selected, earthR, (float)GetTime());
+        if (opts.showCorridors) {
+            space_fx::drawJetStreamParticles(earthR, earthRotationAngle, (float)GetTime());
+            if (adsb.enabled()) space_fx::draw3DFlightCorridors(aircraftList, earthR, earthRotationAngle, dist);
+        }
+        if (eventsOn) space_fx::drawCycloneVortexes(eventList, earthR, earthRotationAngle, (float)GetTime(), dist);
+        if (launchesOn) space_fx::drawLaunchAscents3D(launchList, earthR, earthRotationAngle, simTime, sunSceneDirection, (float)GetTime());
+        if (opts.showMagnetosphere) {
+            const float kp = hazards.weather().kpOk ? (float)hazards.weather().kp : 2.5f;
+            space_fx::drawMagnetosphere(sunSceneDirection, earthR, kp, (float)GetTime(), dist);
+        }
+        if (opts.showDsn) {
+            if (dsnFeed.version() != dsnVer) { dsnVer = dsnFeed.version(); dsnLinks = dsnFeed.links(); }
+            dsn_viz::drawDsnBeams3D(dsnLinks, missions, simTime, earthR, earthRotationAngle, (float)GetTime());
+        }
+        orbSandbox.draw3D(selected >= 0 ? &entities[selected].orbit : nullptr, simTime, kSceneUnitsPerKm);
         if (opts.showClouds) { cirrusModel.transform = earthModel.transform; DrawModel(cirrusModel, { 0, 0, 0 }, 1.0f, WHITE); }
         BeginBlendMode(BLEND_ADDITIVE);
         if (auroraOn && !auroraList.empty()) {
@@ -2666,6 +2743,7 @@ int main(int argc, char** argv) {
 
         if (opts.windOn) {
             const std::vector<WeatherPoint> grid = wx.grid();
+            windStreams.updateAndDraw(grid, screenWidth, screenHeight, frameSeconds, latLonToScreen);
             for (const WeatherPoint& wp : grid) {
                 const Vector2 c = latLonToScreen(wp.lat, wp.lon);
                 if (c.x < -40 || c.x > screenWidth + 40 || c.y < -40 || c.y > screenHeight + 40) continue;
@@ -3114,7 +3192,11 @@ int main(int argc, char** argv) {
             const Color c = halleyB ? Color{ 170, 255, 220, 255 } : Color{ PLANETS[i].r, PLANETS[i].g, PLANETS[i].b, 255 };
             const float rTrue = halleyB ? 0.0f : (float)(PLANETS[i].radiusKm / AU_KM * pxPerAU);
             const float r = std::max(halleyB ? 2.5f : 3.0f, rTrue);
-            if (halleyB) { DrawCircleV(s, r, c); }
+            if (halleyB) {
+                const Vec3d hNext = smallBodyPos(halleyBody, T + 1.0 / 36525.0);
+                const Vec3d hVel{ hNext.x - bodyPos[i].x, hNext.y - bodyPos[i].y, hNext.z - bodyPos[i].z };
+                solar_3d::drawDualTailComet(bodyPos[i], hVel, pxPerAU, solarRelativePosition, projectToScreen);
+            }
             else if (r >= 5.0f) {
                 const Vector3 pw = solarRelativePosition(bodyPos[i]), sw = solarRelativePosition(bodyPos[BODY_SUN]);
                 const Vector3 L = Vector3Normalize(Vector3Subtract(sw, pw)), right = Vector3Normalize(Vector3CrossProduct(fwd, cam.up)), upv = Vector3CrossProduct(right, fwd);
@@ -3145,6 +3227,20 @@ int main(int argc, char** argv) {
             }
             if (i == selBody || i == hovBody) DrawCircleLines((int)s.x, (int)s.y, r + 6.0f, i == selBody ? WHITE : GRAY);
             if (showLabels || i == selBody || i == hovBody) UiText(halleyB ? "Halley" : PLANETS[i].name, (int)s.x + (int)r + 5, (int)s.y - 7, 14, Fade(c, 0.95f));
+            if (opts.showSolar3D && !halleyB && r >= 8.0f) {
+                const double days = simTime / 86400.0 - 10957.5;
+                const float moonScale = i == 2 ? 1.0f : 6.0f;
+                for (int m = 0; m < solar_3d::NMOONS; ++m) {
+                    if (solar_3d::MOONS[m].planetIdx != i) continue;
+                    const Vec3d off = solar_3d::moonOffsetAU(m, days, moonScale);
+                    const Vec3d mp = { bodyPos[i].x + off.x, bodyPos[i].y + off.y, bodyPos[i].z + off.z };
+                    float mw; const Vector2 ms = projectToScreen(solarRelativePosition(mp), &mw);
+                    if (mw <= 0) continue;
+                    const float mr = std::max(2.0f, r * 0.09f);
+                    DrawCircleV(ms, mr, solar_3d::MOONS[m].col);
+                    if (showLabels || r > 18.0f) UiText(solar_3d::MOONS[m].name, (int)ms.x + (int)mr + 3, (int)ms.y - 5, 11, Fade(solar_3d::MOONS[m].col, 0.8f));
+                }
+            }
         }
         if (selBody == BODY_SUN || hovBody == BODY_SUN) DrawCircleLines((int)bodyScr[BODY_SUN].x, (int)bodyScr[BODY_SUN].y, 14.0f, selBody == BODY_SUN ? WHITE : GRAY);
         UiText("Sun", (int)bodyScr[BODY_SUN].x + 12, (int)bodyScr[BODY_SUN].y - 20, 14, { 255, 230, 150, 255 });
@@ -3518,6 +3614,27 @@ int main(int argc, char** argv) {
             for (int k = 1; k < 5; ++k)
                 if (sa <= keys[k].alt) { const float t = (sa - keys[k - 1].alt) / (keys[k].alt - keys[k - 1].alt); skyTop = lerpC(keys[k - 1].top, keys[k].top, t); skyHor2 = lerpC(keys[k - 1].hor, keys[k].hor, t); break; }
         DrawRectangleGradientV(0, 0, (int)screenWidth, (int)screenHeight, skyTop, skyHor2);
+        {
+            double se, sn, su;
+            toHorizontalFrame(sunDirection, se, sn, su);
+            const float fVec[3] = { (float)fx, (float)fy, (float)fz };
+            const float rVec[3] = { (float)rxv, (float)ryv, 0.0f };
+            const float uVec[3] = { (float)ux, (float)uy, (float)uz };
+            const float sVec[3] = { (float)se, (float)sn, (float)su };
+            const float tanHalf[2] = { (float)(screenWidth * 0.5 / skyK), (float)(screenHeight * 0.5 / skyK) };
+            const float res[2] = { screenWidth, screenHeight };
+            const float expVal = 1.0f;
+            SetShaderValue(skySh, skyFwdLoc, fVec, SHADER_UNIFORM_VEC3);
+            SetShaderValue(skySh, skyRightLoc, rVec, SHADER_UNIFORM_VEC3);
+            SetShaderValue(skySh, skyUpLoc, uVec, SHADER_UNIFORM_VEC3);
+            SetShaderValue(skySh, skyTanLoc, tanHalf, SHADER_UNIFORM_VEC2);
+            SetShaderValue(skySh, skyResLoc, res, SHADER_UNIFORM_VEC2);
+            SetShaderValue(skySh, skySunLoc, sVec, SHADER_UNIFORM_VEC3);
+            SetShaderValue(skySh, skyExpLoc, &expVal, SHADER_UNIFORM_FLOAT);
+            BeginShaderMode(skySh);
+            DrawRectangle(0, 0, (int)screenWidth, (int)screenHeight, WHITE);
+            EndShaderMode();
+        }
         const float starVis = Clamp((float)((-sunAltDeg - 3.0) / 9.0), 0.0f, 1.0f);
         const double Tc = (simTime / 86400.0 - 10957.5) / 36525.0;
 
@@ -3641,6 +3758,11 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (auroraOn) sky_fx::drawSkyAurora(auroraList, skyObs.lat, skyObs.lon, starVis, (float)GetTime(), projectSkyDirection);
+        if (adsb.enabled()) sky_fx::drawSkyAircraft(aircraftList, skyObs.lat, skyObs.lon, showLabels, projectSkyDirection);
+        terrainHorizon.updateForStation(skyObs.lat, skyObs.lon);
+        terrainHorizon.draw(projectSkyDirection);
+
         const Vec3d sunUnit = sunDirection;
         Vector2 sunScr{ 0, 0 };
         bool sunOk = false;
@@ -3722,6 +3844,13 @@ int main(int argc, char** argv) {
         const float kProj = (screenHeight * 0.5f) / std::tan(22.5f * (float)DEG);
 
         if (procFade > 0.0f) {
+            for (const solar_3d::GalNebula& neb : solar_3d::galaxyNebulae()) {
+                float nw; const Vector2 ns = projectToScreen(Vector3Subtract(galacticToRender(neb.pos.x, neb.pos.z, neb.pos.y), tg), &nw);
+                if (nw <= 0) continue;
+                const float nr = std::min(neb.radiusPc * (kProj / nw), 320.0f);
+                if (nr < 3.0f || ns.x < -nr || ns.x > screenWidth + nr || ns.y < -nr || ns.y > screenHeight + nr) continue;
+                DrawCircleGradient((int)ns.x, (int)ns.y, nr, Fade(neb.col, 0.08f * procFade), BLANK);
+            }
             float w; const Vector2 gc = projectToScreen(Vector3Subtract({ 0, 0, 0 }, tg), &w);
             if (w > 0) {
                 const float k = kProj / w;
@@ -3776,6 +3905,7 @@ int main(int argc, char** argv) {
                 if (w > 0) UiText(arm.name, (int)s.x, (int)s.y, 13, Fade({ 150, 190, 255, 255 }, 0.8f));
             }
         }
+        exo::drawExoplanetSystems(tg, d, simTime, showLabels, galacticToRender, projectToScreen);
 
         for (size_t i = 0; i < gal.size(); ++i) {
             const GalObj& o = gal[i];
@@ -4318,7 +4448,14 @@ int main(int argc, char** argv) {
                     ui.toggle(tx, y, tw, "Ocean sun-glint", opts.showSpecular); y += 24;
                     ui.toggle(tx, y, tw, "City lights at night", opts.showNightLights); y += 24;
                     ui.toggle(tx, y, tw, "Constellation lines   [Q]", opts.showConst); y += 24;
-                    ui.toggle(tx, y, tw, "City names   [I]", opts.showCities); y += 28;
+                    ui.toggle(tx, y, tw, "City names   [I]", opts.showCities); y += 24;
+                    ui.toggle(tx, y, tw, "Seamless 3D map tiles", opts.seamlessGlobe); y += 24;
+                    ui.toggle(tx, y, tw, "Magnetosphere & solar wind", opts.showMagnetosphere); y += 24;
+                    ui.toggle(tx, y, tw, "Sensor swaths & ISL mesh", opts.showSwaths); y += 24;
+                    ui.toggle(tx, y, tw, "3D flight corridors & jet stream", opts.showCorridors); y += 24;
+                    { bool v = opts.showDsn; if (ui.toggle(tx, y, tw, "NASA Deep Space Network beams", v)) { opts.showDsn = v; dsnFeed.setEnabled(v); } y += 24; }
+                    ui.toggle(tx, y, tw, "EarthCam / Chase-Cam PiP", opts.earthCamPip, "Live nadir or 3D chase camera when a satellite is selected"); y += 24;
+                    ui.toggle(tx, y, tw, "Long-exposure light trails", opts.longExposure, "Accumulates star, satellite and city-light trails"); y += 28;
                     drawPopupSectionTitle(lx, y, "SATELLITES");
                     ui.toggle(tx, y, tw, "Labels   [L]", showLabels); y += 24;
                     ui.toggle(tx, y, tw, "Orbit lines of named objects   [O]", showOrbits); y += 24;
@@ -4336,7 +4473,8 @@ int main(int argc, char** argv) {
                     ui.toggle(tx, y, tw, "Labels   [L]", showLabels); y += 24;
                     ui.toggle(tx, y, tw, "Constellation lines and names   [Q]", opts.showConst); y += 24;
                     ui.toggle(tx, y, tw, "Deep-sky objects (Messier)", opts.showDeepSky); y += 24;
-                    ui.toggle(tx, y, tw, "Only visible passes in the planner", skyVisOnly); y += 28;
+                    ui.toggle(tx, y, tw, "Only visible passes in the planner", skyVisOnly); y += 24;
+                    ui.toggle(tx, y, tw, "Long-exposure star trails", opts.longExposure); y += 28;
                     orbitClasses(lx, tx, y);
                 }
                 if (mode == Mode::Globe) orbitClasses(cx2, tx2, y2);
@@ -4447,7 +4585,7 @@ int main(int argc, char** argv) {
         if (presetsOpen) {
             const float pw = 360.0f, lx = std::min(presetsX, screenWidth - pw - 8.0f), py = toolbarHeight + 6.0f;
             if (cineTours.empty()) buildCineTours();
-            const float ph = 74.0f + 24.0f + (float)cineTours.size() * 34.0f + kNumHighlights * 32.0f;
+            const float ph = 74.0f + 56.0f + (float)cineTours.size() * 34.0f + kNumHighlights * 32.0f;
             uiShadowBox({ lx, py, pw, ph }, 0.94f);
             ui.region({ lx, py, pw, ph });
             float y = py + 10.0f;
@@ -4468,6 +4606,21 @@ int main(int argc, char** argv) {
                 if (tourActive) { tourTimer = 0.0; applyHighlight(tourIndex); }
             }
             y += 28.0f;
+            drawPopupSectionTitle(lx, y, TextFormat("KEYFRAME CAMERA (%zu)", camKeyframes.size()));
+            {
+                const float bw = (tw - 10.0f) / 3.0f;
+                if (ui.button({ tx, y, bw, 24.0f }, "+ Keyframe", false, "Record current view and time")) {
+                    camKeyframes.push_back({ mode, yaw, pitch, dist, mapCentreU, mapCentreV, mapWidthPx, simTime });
+                }
+                if (ui.button({ tx + bw + 5.0f, y, bw, 24.0f }, kfPlaying ? "Stop" : "Play", kfPlaying, "Play smooth camera path")) {
+                    if (!kfPlaying && camKeyframes.size() >= 2) { kfPlaying = true; kfTime = 0.0f; presetsOpen = false; }
+                    else kfPlaying = false;
+                }
+                if (ui.button({ tx + 2.0f * (bw + 5.0f), y, bw, 24.0f }, "Clear", false, "Clear recorded keyframes")) {
+                    camKeyframes.clear(); kfPlaying = false;
+                }
+                y += 30.0f;
+            }
             drawPopupSectionTitle(lx, y, "CURATED HIGHLIGHTS");
             for (int i = 0; i < kNumHighlights; ++i) {
                 const auto& h = kHighlights[i];
@@ -4638,7 +4791,9 @@ int main(int argc, char** argv) {
                 if (ui.button({ rxx + 92, ryy + 5, 26, 24 }, ">", false, "Next frame")) { radarPlay = false; radarIdx = (radarIdx + 1) % (int)radarLayers.size(); }
                 const RadarFrame& f = radarFrames[std::min<size_t>(radarShown, radarFrames.size() - 1)];
                 const double ageMin = (nowUnix() - f.time) / 60.0;
-                UiText(TextFormat("Radar  %s  (%.0f min ago)", fmtClock(f.time, opts.localTime).substr(11, 5).c_str(), std::max(0.0, ageMin)), (int)rxx + 128, (int)ryy + 9, 13, WHITE);
+                UiText(f.nowcast ? TextFormat("Radar  %s  (FORECAST)", fmtClock(f.time, opts.localTime).substr(11, 5).c_str())
+                                 : TextFormat("Radar  %s  (%.0f min ago)", fmtClock(f.time, opts.localTime).substr(11, 5).c_str(), std::max(0.0, ageMin)),
+                       (int)rxx + 128, (int)ryy + 9, 13, f.nowcast ? Color{ 120, 235, 255, 255 } : WHITE);
             }
         }
 
@@ -4726,6 +4881,8 @@ int main(int argc, char** argv) {
         slot = t;
         return slot.id ? &slot : nullptr;
     };
+    bool hideLearnMore = false;
+    std::string lastLearnMoreKey;
     auto drawInfoCard = [&](const InfoRequest& req, const std::vector<InfoLink>& links, int x, int y, int w, const std::string& title) {
         const InfoCard card = infoLookup.get(req);
         const Texture2D* tex = card.ready ? infoTexture(card.imageFile) : nullptr;
@@ -4755,7 +4912,8 @@ int main(int argc, char** argv) {
         uiShadowBox({ (float)x, (float)y, (float)w, (float)h });
         ui.region({ (float)x, (float)y, (float)w, (float)h });
         UiText("LEARN MORE", x + pad, y + 10, 11, { 120, 130, 150, 255 });
-        DrawLine(x + pad + 84, y + 17, x + w - pad, y + 17, Fade(WHITE, 0.10f));
+        DrawLine(x + pad + 84, y + 17, x + w - pad - 24, y + 17, Fade(WHITE, 0.10f));
+        if (ui.button({ (float)(x + w - 26), (float)(y + 6), 20.0f, 20.0f }, "X", false, "Close")) hideLearnMore = true;
         int yy = y + 30;
         if (tex) {
             const float iw = std::min((float)inner, imgH * (float)tex->width / tex->height);
@@ -4981,6 +5139,9 @@ int main(int argc, char** argv) {
                         addRow("Range rate", TextFormat("%+.2f km/s", rangeRate));
                         addRow("Doppler (145.8M)", TextFormat("%+.2f kHz", dop145), std::fabs(dop145) > 0.1 ? Color{ 140, 220, 255, 255 } : textColor);
                         addRow("Doppler (437.5M)", TextFormat("%+.2f kHz", dop437), std::fabs(dop437) > 0.1 ? Color{ 140, 220, 255, 255 } : textColor);
+                        const double fspl437 = 20.0 * std::log10(std::max(1.0, lk.range)) + 20.0 * std::log10(437.5) + 32.44;
+                        const double latencyMs = lk.range / 299.792458;
+                        addRow("FSPL (437.5 MHz)", TextFormat("%.1f dB  (%.1f ms)", fspl437, latencyMs));
                     } else {
                         addRow("Now", TextFormat("below horizon (el %.0f°)", lk.el / DEG), { 150, 150, 150, 255 });
                         addRow("Range rate", TextFormat("%+.2f km/s", rangeRate), mutedColor);
@@ -5150,11 +5311,35 @@ int main(int argc, char** argv) {
                 }
             }
             if (have) {
+                if (cardOn && cardReq.key != lastLearnMoreKey) { lastLearnMoreKey = cardReq.key; hideLearnMore = false; }
                 const int ph = uiDrawPanel(pd, px, py0, 288);
-                if (cardOn) drawInfoCard(cardReq, cardLinks, cardLeft - 300, py0, 288, pd.title);
+                if (ui.button({ (float)(px + 288 - 26), (float)(py0 + 6), 20.0f, 20.0f }, "X", false, "Close")) {
+                    selected = -1; follow = false; selectedAc.clear(); selectedShip = 0;
+                    selBody = -1; followBody = false; selGal = -1; followGal = false; selMission = -1;
+                }
+                if (cardOn && !hideLearnMore) drawInfoCard(cardReq, cardLinks, cardLeft - 300, py0, 288, pd.title);
                 if (satMode && selected >= 0 && cm < 0 && entities[selected].norad) {
                     const bool fav = favourites.count(entities[selected].norad) > 0;
                     if (ui.button({ (float)px, (float)(py0 + ph + 8), 288.0f, 26.0f }, fav ? "Remove from favourites   [\\]" : "Add to favourites   [\\]", fav, "Favourites are always labelled and get pass alerts", { 255, 205, 90, 255 })) toggleFavourite(selected);
+                    if (mode == Mode::Globe) {
+                        if (ui.button({ (float)px, (float)(py0 + ph + 40), 288.0f, 26.0f }, orbSandbox.open ? "Hide Maneuver / Kessler Sandbox" : "Orbital Maneuver & Kessler Sandbox", orbSandbox.open, "Preview Delta-v burns and orbital fragmentation")) {
+                            orbSandbox.open = !orbSandbox.open;
+                            orbSandbox.satIndex = selected;
+                        }
+                        if (orbSandbox.open) {
+                            const float sy = (float)(py0 + ph + 72);
+                            uiShadowBox({ (float)px, sy, 288.0f, 132.0f }, 0.92f);
+                            ui.region({ (float)px, sy, 288.0f, 132.0f });
+                            ui.slider((float)px + 10, sy + 8, 268.0f, "Prograde dV", orbSandbox.dvProgradeMs, -500.0f, 500.0f, "%+.0f m/s");
+                            ui.slider((float)px + 10, sy + 38, 268.0f, "Normal dV", orbSandbox.dvNormalMs, -500.0f, 500.0f, "%+.0f m/s");
+                            if (ui.button({ (float)px + 10, sy + 72, 168.0f, 24.0f }, "Simulate Fragmentation", orbSandbox.kesslerActive, "Spawn 160 Kessler debris fragments")) {
+                                orbSandbox.triggerKessler(entities[selected].orbit, simTime);
+                            }
+                            if (ui.button({ (float)px + 184, sy + 72, 94.0f, 24.0f }, "Reset", false, "Reset burn and debris")) orbSandbox.reset();
+                            const Orbit pOrb = sandbox::OrbitalSandbox::perturbOrbit(entities[selected].orbit, simTime, orbSandbox.dvProgradeMs * 0.001, orbSandbox.dvNormalMs * 0.001);
+                            UiText(TextFormat("New: %.0f x %.0f km", pOrb.a * (1.0 - pOrb.e) - earth.radiusKm, pOrb.a * (1.0 + pOrb.e) - earth.radiusKm), (int)px + 10, (int)sy + 104, 12, Color{ 255, 140, 240, 255 });
+                        }
+                    }
                 }
             }
         }
@@ -5407,10 +5592,34 @@ int main(int argc, char** argv) {
         SetShaderValue(blurSh, blurDirLoc, ty, SHADER_UNIFORM_VEC2); fxPass(a, b.texture, &blurSh);
     };
     auto runFx = [&]() {
+        const Texture2D* sceneTex = &fxScene.texture;
+        if (opts.longExposure) {
+            const int w = fxScene.texture.width, h = fxScene.texture.height;
+            if (trailA.id == 0 || trailA.texture.width != w || trailA.texture.height != h) {
+                if (trailA.id != 0) UnloadRenderTexture(trailA);
+                if (trailB.id != 0) UnloadRenderTexture(trailB);
+                trailA = LoadRenderTexture(w, h); trailB = LoadRenderTexture(w, h);
+                BeginTextureMode(trailA); ClearBackground(BLACK); EndTextureMode();
+                lastTrailMode = mode;
+            } else if (lastTrailMode != mode) {
+                BeginTextureMode(trailA); ClearBackground(BLACK); EndTextureMode();
+                lastTrailMode = mode;
+            }
+            const float decay = 0.96f;
+            SetShaderValue(trailSh, trailDecayLoc, &decay, SHADER_UNIFORM_FLOAT);
+            BeginTextureMode(trailB);
+            BeginShaderMode(trailSh);
+            SetShaderValueTexture(trailSh, trailPrevLoc, trailA.texture);
+            DrawTexturePro(fxScene.texture, { 0, 0, (float)w, -(float)h }, { 0, 0, (float)w, (float)h }, { 0, 0 }, 0.0f, WHITE);
+            EndShaderMode();
+            EndTextureMode();
+            std::swap(trailA, trailB);
+            sceneTex = &trailA.texture;
+        }
         const float strength = opts.fx >= 2 ? 1.0f : 0.55f;
-        const float texel[2] = { 1.0f / fxScene.texture.width, 1.0f / fxScene.texture.height };
+        const float texel[2] = { 1.0f / sceneTex->width, 1.0f / sceneTex->height };
         SetShaderValue(brightSh, brightTexelLoc, texel, SHADER_UNIFORM_VEC2);
-        fxPass(fxA, fxScene.texture, &brightSh);
+        fxPass(fxA, *sceneTex, &brightSh);
         fxBlur(fxA, fxB); fxBlur(fxA, fxB);
         fxPass(fxC, fxA.texture, nullptr);
         fxBlur(fxC, fxD); fxBlur(fxC, fxD);
@@ -5445,11 +5654,36 @@ int main(int argc, char** argv) {
         BeginShaderMode(fxSh);
         SetShaderValueTexture(fxSh, fxBloomALoc, fxA.texture);
         SetShaderValueTexture(fxSh, fxBloomBLoc, fxC.texture);
-        DrawTexturePro(fxScene.texture, { 0, 0, (float)fxScene.texture.width, -(float)fxScene.texture.height }, { 0, 0, screenWidth, screenHeight }, { 0, 0 }, 0.0f, WHITE);
+        DrawTexturePro(*sceneTex, { 0, 0, (float)sceneTex->width, -(float)sceneTex->height }, { 0, 0, screenWidth, screenHeight }, { 0, 0 }, 0.0f, WHITE);
         EndShaderMode();
     };
 
     while (!WindowShouldClose()) {
+        if (kfPlaying && camKeyframes.size() >= 2) {
+            kfTime += frameSeconds * 0.25f; // 4 seconds per segment
+            const int seg = (int)kfTime;
+            if (seg >= (int)camKeyframes.size() - 1) { kfPlaying = false; }
+            else {
+                const float f = kfTime - (float)seg;
+                const float s = f * f * (3.0f - 2.0f * f);
+                const CamKeyframe& a = camKeyframes[seg], & b = camKeyframes[seg + 1];
+                if (a.m != mode) setMode(a.m);
+                yaw = a.yaw + (b.yaw - a.yaw) * s;
+                pitch = a.pitch + (b.pitch - a.pitch) * s;
+                dist = distGoal = a.dist + (b.dist - a.dist) * s;
+                mapCentreU = a.u + (b.u - a.u) * s;
+                mapCentreV = a.v + (b.v - a.v) * s;
+                mapWidthPx = a.w + (b.w - a.w) * s;
+                simTime = a.t + (b.t - a.t) * s;
+            }
+        }
+        {
+            const float wGain = (mode == Mode::Map && opts.windOn) ? 0.5f : 0.0f;
+            const float rGain = (mode == Mode::Map && opts.radarOn) ? 0.6f : 0.0f;
+            const float oGain = (mode == Mode::Globe) ? 0.5f : 0.0f;
+            const float gGain = (mode == Mode::Globe && opts.showMagnetosphere && dist > earthR * 1.4f && dist < earthR * 3.2f) ? 0.7f : 0.0f;
+            spatialAudio.update(wGain, rGain, oGain, gGain);
+        }
         beginFrame();
         if (reportBenchmark()) break;
         swapInHighResolutionEarth();
@@ -5528,6 +5762,49 @@ int main(int argc, char** argv) {
             case Mode::Galaxy: drawGalaxyScene(); break;
         }
         if (fxOn) { EndTextureMode(); runFx(); }
+        if (mode == Mode::Globe && selected >= 0 && opts.earthCamPip && !cineOn) {
+            const Entity& se = entities[selected];
+            const Vector3 vel = Vector3Subtract(toRender(se.orbit.positionAt(simTime + 5.0)), toRender(se.orbit.positionAt(simTime)));
+            const Vector3 fwdDir = Vector3LengthSqr(vel) > 1e-9f ? Vector3Normalize(vel) : Vector3{ 0, 0, 1 };
+            const Vector3 upDir = Vector3Normalize(se.pos);
+            Camera3D eCam{};
+            eCam.fovy = 54.0f; eCam.projection = CAMERA_PERSPECTIVE;
+            if (earthCamMode == 0) {
+                eCam.position = se.pos;
+                eCam.target = { 0, 0, 0 };
+                eCam.up = fwdDir;
+            } else {
+                eCam.position = Vector3Add(Vector3Subtract(se.pos, Vector3Scale(fwdDir, 0.22f)), Vector3Scale(upDir, 0.09f));
+                eCam.target = Vector3Add(se.pos, Vector3Scale(fwdDir, 0.35f));
+                eCam.up = upDir;
+            }
+            BeginTextureMode(earthCamTex);
+            ClearBackground({ 2, 3, 8, 255 });
+            SetShaderValue(earthSh, earthSunDirLoc, &sunSceneDirection, SHADER_UNIFORM_VEC3);
+            SetShaderValue(earthSh, earthViewPosLoc, &eCam.position, SHADER_UNIFORM_VEC3);
+            rlSetClipPlanes(0.01, 200.0);
+            BeginMode3D(eCam);
+            DrawModel(earthModel, { 0, 0, 0 }, 1.0f, WHITE);
+            if (earthCamMode == 1) drawSpacecraftModel(modelKindFor(se.name, se.cat, se.kind == Kind::Ship, se.oclass), spacecraftFrame(se.pos, vel), 0.025f, se.color, (float)GetTime());
+            BeginBlendMode(BLEND_ADDITIVE);
+            SetShaderValue(atmoSh, atmosphereSunDirLoc, &sunSceneDirection, SHADER_UNIFORM_VEC3);
+            SetShaderValue(atmoSh, atmosphereViewPosLoc, &eCam.position, SHADER_UNIFORM_VEC3);
+            DrawModel(atmoModel, { 0, 0, 0 }, 1.0f, WHITE);
+            EndBlendMode();
+            EndMode3D();
+            EndTextureMode();
+
+            const float pw = 320.0f, ph = 200.0f;
+            const float px = screenWidth - pw - 16.0f, py = screenHeight - (opts.showStatus ? 24.0f : 0.0f) - ph - 16.0f;
+            const Rectangle pRec{ px, py, pw, ph };
+            uiShadowBox(pRec, 0.92f);
+            DrawTexturePro(earthCamTex.texture, { 0, 0, (float)earthCamTex.texture.width, -(float)earthCamTex.texture.height }, pRec, { 0, 0 }, 0.0f, WHITE);
+            const bool pHov = CheckCollisionPointRec(mouse, pRec);
+            DrawRectangleLinesEx(pRec, 1.2f, pHov ? Color{ 130, 205, 255, 255 } : Fade(WHITE, 0.35f));
+            UiText(earthCamMode == 0 ? TextFormat("%s  •  EarthCam (click to switch)", se.name.c_str()) : TextFormat("%s  •  Chase Cam (click to switch)", se.name.c_str()),
+                   (int)px + 8, (int)py + 6, 11, pHov ? WHITE : Fade(WHITE, 0.85f));
+            if (pHov && IsMouseButtonPressed(MOUSE_BUTTON_LEFT) && !ui.overUi) earthCamMode = 1 - earthCamMode;
+        }
         drawSatelliteOverlay();
         drawMissionOverlay();
         drawGlobeCities();
@@ -5551,6 +5828,51 @@ int main(int argc, char** argv) {
         drawHelpOverlay();
         drawMapOverlays();
         drawStatusBarAndHints();
+        if (mode == Mode::Map || mode == Mode::Globe) {
+            const float barH = 24.0f;
+            const float startX = 320.0f;
+            const float maxX = screenWidth - 312.0f;
+            float bx0 = startX;
+            float barY = toolbarHeight + (opts.tactical && mode == Mode::Map ? 56.0f : 8.0f);
+            auto chip = [&](const char* lbl, bool on, const char* tip) -> bool {
+                const float w = (float)UiMeasure(lbl, 12) + 16.0f;
+                if (bx0 + w > maxX && bx0 > startX) { bx0 = startX; barY += barH + 5.0f; }
+                const bool clicked = ui.button({ bx0, barY, w, barH }, lbl, on, tip);
+                bx0 += w + 5.0f;
+                return clicked;
+            };
+            if (mode == Mode::Map) {
+                if (chip("Satellite", opts.baseMap == 0, "Blue Marble satellite imagery")) { opts.baseMap = 0; opts.save(); }
+                if (chip("Dark", opts.baseMap == 1, "Dark street map")) { opts.baseMap = 1; opts.save(); }
+                if (chip("Map", opts.baseMap == 2, "Standard street map")) { opts.baseMap = 2; opts.save(); }
+                if (chip("MODIS", opts.baseMap == 3, "NASA MODIS daily satellite")) { opts.baseMap = 3; opts.save(); }
+                bx0 += 6.0f;
+                if (chip("Radar", opts.radarOn, "Live RainViewer precipitation radar  (D)")) toggleRadar();
+                if (chip("Clouds", opts.cloudsOn, "Live IR satellite cloud cover  (K)")) opts.cloudsOn = !opts.cloudsOn;
+                if (chip("Wind", opts.windOn, "Live surface wind field  (Z)")) opts.windOn = !opts.windOn;
+                if (chip("Weather", wxProbe, "Live weather & forecast probe  (X)")) wxProbe = !wxProbe;
+                if (chip("Aircraft", adsb.enabled(), "Live ADS-B aircraft  (A)")) adsb.setEnabled(!adsb.enabled());
+                if (chip("Ships", shipsOn, "Live AIS vessels  (B)")) toggleShips();
+            } else {
+                if (chip("Clouds", opts.showClouds, "3D cloud layer")) { opts.showClouds = !opts.showClouds; opts.save(); }
+                if (chip("Night Lights", opts.showNightLights, "City lights on night side")) { opts.showNightLights = !opts.showNightLights; opts.save(); }
+                if (chip("Aurora", auroraOn, "NOAA aurora & space weather  (F5)")) { auroraOn = !auroraOn; hazards.setAurora(auroraOn); }
+                if (chip("DSN", opts.showDsn, "NASA Deep Space Network radio beams")) { opts.showDsn = !opts.showDsn; dsnFeed.setEnabled(opts.showDsn); opts.save(); }
+                if (chip("Magnetosphere", opts.showMagnetosphere, "3D Van Allen belts & solar wind")) { opts.showMagnetosphere = !opts.showMagnetosphere; opts.save(); }
+            }
+            if (chip("Borders", ovOn[ov::BORDERS], "Country borders")) setOverlay(ov::BORDERS, !ovOn[ov::BORDERS]);
+            {
+                const bool sevOn = ovOn[ov::NWS] || ovOn[ov::NHC];
+                if (chip("Severe", sevOn, "NWS severe weather & tropical cyclones")) {
+                    setOverlay(ov::NWS, !sevOn); setOverlay(ov::NHC, !sevOn);
+                }
+            }
+            if (chip("Audio", opts.audioOn, "Procedural spatial audio soundscape")) {
+                opts.audioOn = !opts.audioOn;
+                spatialAudio.setEnabled(opts.audioOn);
+                opts.save();
+            }
+        }
         drawInfoPanels();
         drawWeatherCard();
         drawTacticalPanel();
@@ -5570,6 +5892,7 @@ int main(int argc, char** argv) {
         EndDrawing();
     }
 
+    spatialAudio.shutdown();
     acHist.save(acHistFile); shipHist.save(shipHistFile);
     ais.shutdown();  // close the aisstream.io WebSocket politely
     CloseWindow();

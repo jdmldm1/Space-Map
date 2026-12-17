@@ -52,7 +52,7 @@ inline void turnedBox(Vector3 c, Vector3 size, Vector3 axis, float deg, Color co
 }
 }  // namespace models_detail
 
-inline void drawSpacecraftModel(ModelKind kind, const Matrix& frame, float scale, Color tint) {
+inline void drawSpacecraftModel(ModelKind kind, const Matrix& frame, float scale, Color tint, float timeSec = 0.0f) {
     using namespace models_detail;
     const Color body = { 214, 218, 226, 255 }, gold = { 205, 160, 70, 255 }, panel = { 38, 70, 150, 255 }, dark = { 70, 74, 86, 255 };
     const Color foil = { 226, 190, 96, 255 }, silver = { 190, 196, 210, 255 };
@@ -158,6 +158,21 @@ inline void drawSpacecraftModel(ModelKind kind, const Matrix& frame, float scale
             box({ 0.85f, 0, 0 }, { 0.95f, 0.012f, 0.42f }, panel); box({ -0.85f, 0, 0 }, { 0.95f, 0.012f, 0.42f }, panel);
             tube({ 0, 0.25f, 0 }, { 0, 0.5f, 0 }, 0.04f, 0.14f, body);
             break;
+    }
+    // Live navigation strobes & ion/RCS aft thruster glow for active spacecraft
+    if (kind != ModelKind::Debris && kind != ModelKind::RocketBody) {
+        BeginBlendMode(BLEND_ADDITIVE);
+        const float strobe = std::fmod(timeSec, 1.4f) < 0.12f ? 1.0f : 0.15f;
+        if (kind == ModelKind::Station || kind == ModelKind::Tiangong || kind == ModelKind::Capsule || kind == ModelKind::Soyuz || kind == ModelKind::Cargo) {
+            DrawSphere({ 0.95f, 0.06f, 0.0f }, 0.045f * strobe + 0.015f, Fade({ 90, 255, 130, 255 }, strobe));
+            DrawSphere({ -0.95f, 0.06f, 0.0f }, 0.045f * strobe + 0.015f, Fade({ 255, 80, 80, 255 }, strobe));
+        }
+        if (kind == ModelKind::Starlink || kind == ModelKind::ComSat || kind == ModelKind::Generic || kind == ModelKind::Nav) {
+            // Subtle xenon ion drive plume at -Z
+            const float ionPulse = 0.75f + 0.25f * std::sin(timeSec * 8.0f);
+            DrawCylinderEx({ 0, 0, -0.35f }, { 0, 0, -0.72f }, 0.03f, 0.10f, 8, Fade({ 100, 195, 255, 255 }, 0.45f * ionPulse));
+        }
+        EndBlendMode();
     }
     rlPopMatrix();
 }

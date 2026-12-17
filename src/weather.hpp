@@ -13,7 +13,7 @@
 #include "net.hpp"
 #include "time_utils.hpp"
 
-struct RadarFrame { double time = 0; std::string path; };
+struct RadarFrame { double time = 0; std::string path; bool nowcast = false; };
 
 class RadarFeed {
 public:
@@ -32,14 +32,21 @@ public:
         const size_t r = s.find("\"radar\"");
         if (r == std::string::npos) return out;
         const size_t past = s.find("\"past\"", r);
-        for (const std::string& o : ais::objectsOf(s, past == std::string::npos ? r : past)) {
-            RadarFrame f;
-            double t = 0;
-            if (!ais::jnum(o, "time", t)) continue;
-            f.time = t; f.path = ais::jraw(o, "path");
-            if (!f.path.empty()) out.push_back(f);
-            if (out.size() >= 24) break;
-        }
+        const size_t nowcast = s.find("\"nowcast\"", r);
+        auto addSection = [&](size_t startPos, size_t endPos, bool isNowcast) {
+            if (startPos == std::string::npos) return;
+            const std::string sub = (endPos != std::string::npos && endPos > startPos) ? s.substr(startPos, endPos - startPos) : s.substr(startPos);
+            for (const std::string& o : ais::objectsOf(sub, 0)) {
+                RadarFrame f;
+                double t = 0;
+                if (!ais::jnum(o, "time", t)) continue;
+                f.time = t; f.path = ais::jraw(o, "path"); f.nowcast = isNowcast;
+                if (!f.path.empty()) out.push_back(f);
+                if (out.size() >= 30) break;
+            }
+        };
+        addSection(past == std::string::npos ? r : past, nowcast, false);
+        addSection(nowcast, std::string::npos, true);
         return out;
     }
 

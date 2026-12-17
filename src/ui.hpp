@@ -52,6 +52,8 @@ struct Options {
     bool radarOn = false, cloudsOn = false, windOn = false;
     bool showHints = true, vsync = true, showStatus = true;
     bool showMissions = true, showDeepSky = true;
+    bool seamlessGlobe = true, showMagnetosphere = true, showSwaths = true, showCorridors = true, showSolar3D = true;
+    bool showDsn = true, earthCamPip = false, longExposure = false, audioOn = false;
     bool satCat[6] = { true, true, true, true, true, true };  // satellite group filters
     int passHours = 0, passMinEl = 0, alertLead = 1;       // planner horizon (24h/3d/7d), min elevation (0/10/20/30), alert lead (5/10/30 min)
     bool passAlerts = false, osNotify = true;
@@ -83,6 +85,8 @@ struct Options {
         I("units", units); B("localTime", localTime); F("markerScale", markerScale); F("starBright", starBright); B("showClouds", showClouds); B("showNightLights", showNightLights); B("showConst", showConst); B("showCities", showCities); B("showSpecular", showSpecular);
         B("satLEO", satLEO); B("satMEO", satMEO); B("satGEO", satGEO); B("satHEO", satHEO); I("satCategory", satCategory); B("acGround", acGround); B("acTrails", acTrails); I("acMinAlt", acMinAlt); I("milFilter", milFilter);
         B("shipCargo", shipCargo); B("shipTanker", shipTanker); B("shipPass", shipPass); B("shipFish", shipFish); B("shipOther", shipOther); B("shipMoving", shipMoving);
+        B("seamlessGlobe", seamlessGlobe); B("showMagnetosphere", showMagnetosphere); B("showSwaths", showSwaths); B("showCorridors", showCorridors); B("showSolar3D", showSolar3D);
+        B("showDsn", showDsn); B("earthCamPip", earthCamPip); B("longExposure", longExposure); B("audioOn", audioOn);
         I("baseMap", baseMap); F("radarOpacity", radarOpacity); B("showHints", showHints); B("vsync", vsync); B("showStatus", showStatus); B("showMissions", showMissions); B("tactical", tactical); B("showDeepSky", showDeepSky); I("missionTrails", missionTrails); I("passHours", passHours); I("passMinEl", passMinEl); I("alertLead", alertLead); B("passAlerts", passAlerts); B("osNotify", osNotify);
         if (kv.count("satCats")) { const std::string& sc = kv["satCats"]; for (int i = 0; i < 6 && i < (int)sc.size(); ++i) satCat[i] = sc[i] != '0'; }
         if (kv.count("ais_nmea")) aisNmea = kv["ais_nmea"];
@@ -103,7 +107,9 @@ struct Options {
           << "\nshowSpecular=" << showSpecular << "\nsatLEO=" << satLEO << "\nsatMEO=" << satMEO << "\nsatGEO=" << satGEO << "\nsatHEO=" << satHEO << "\nsatCategory=" << satCategory
           << "\nacGround=" << acGround << "\nacTrails=" << acTrails << "\nacMinAlt=" << acMinAlt << "\nmilFilter=" << milFilter << "\nshipCargo=" << shipCargo << "\nshipTanker=" << shipTanker
           << "\nshipPass=" << shipPass << "\nshipFish=" << shipFish << "\nshipOther=" << shipOther << "\nshipMoving=" << shipMoving << "\nbaseMap=" << baseMap
-          << "\nradarOpacity=" << radarOpacity << "\nshowHints=" << showHints << "\nvsync=" << vsync << "\nshowStatus=" << showStatus << "\nshowMissions=" << showMissions << "\ntactical=" << tactical << "\nshowDeepSky=" << showDeepSky << "\nmissionTrails=" << missionTrails << "\npassHours=" << passHours << "\npassMinEl=" << passMinEl << "\nalertLead=" << alertLead << "\npassAlerts=" << passAlerts << "\nosNotify=" << osNotify << "\nsatCats=" << (satCat[0] ? 1 : 0) << (satCat[1] ? 1 : 0) << (satCat[2] ? 1 : 0) << (satCat[3] ? 1 : 0) << (satCat[4] ? 1 : 0) << (satCat[5] ? 1 : 0) << "\nais_nmea=" << aisNmea << "\naisstream_key=" << aisKey << "\noverlays=" << overlays << "\novOpacity=" << ovOpacity << "\nwebhook=" << webhook << "\nadsb_receiver=" << adsbReceiver << "\nfx=" << fx << "\napi_port=" << apiPort << "\n";
+          << "\nradarOpacity=" << radarOpacity << "\nshowHints=" << showHints << "\nvsync=" << vsync << "\nshowStatus=" << showStatus << "\nshowMissions=" << showMissions << "\ntactical=" << tactical << "\nshowDeepSky=" << showDeepSky
+          << "\nseamlessGlobe=" << seamlessGlobe << "\nshowMagnetosphere=" << showMagnetosphere << "\nshowSwaths=" << showSwaths << "\nshowCorridors=" << showCorridors << "\nshowSolar3D=" << showSolar3D
+          << "\nshowDsn=" << showDsn << "\nearthCamPip=" << earthCamPip << "\nlongExposure=" << longExposure << "\naudioOn=" << audioOn << "\nmissionTrails=" << missionTrails << "\npassHours=" << passHours << "\npassMinEl=" << passMinEl << "\nalertLead=" << alertLead << "\npassAlerts=" << passAlerts << "\nosNotify=" << osNotify << "\nsatCats=" << (satCat[0] ? 1 : 0) << (satCat[1] ? 1 : 0) << (satCat[2] ? 1 : 0) << (satCat[3] ? 1 : 0) << (satCat[4] ? 1 : 0) << (satCat[5] ? 1 : 0) << "\nais_nmea=" << aisNmea << "\naisstream_key=" << aisKey << "\noverlays=" << overlays << "\novOpacity=" << ovOpacity << "\nwebhook=" << webhook << "\nadsb_receiver=" << adsbReceiver << "\nfx=" << fx << "\napi_port=" << apiPort << "\n";
     }
 };
 

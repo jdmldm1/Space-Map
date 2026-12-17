@@ -17,6 +17,7 @@ uniform sampler2D texture0; uniform vec3 sunDir; uniform vec3 viewPos; uniform v
 uniform float cloudT; uniform float cloudAmt; uniform float specAmt; uniform float tm;
 uniform sampler2D texture2; uniform float reliefAmt; uniform float dayPx; uniform float nightPx;
 uniform sampler2D texture1; uniform float nightAmt;
+uniform vec3 moonPos; uniform float eclipseOn;
 out vec4 finalColor;
 float hash(vec3 p){ p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
 float noise(vec3 x){
@@ -55,11 +56,24 @@ void main(){
     vec3 Tg = dp2perp * du1.x + dp1perp * du2.x, Bt = dp2perp * du1.y + dp1perp * du2.y;
     float inv = inversesqrt(max(max(dot(Tg, Tg), dot(Bt, Bt)), 1e-20));
     float hE, hW, hN, hS, kRelief;
+    float reliefShadow = 1.0;
     if (reliefAmt > 0.5) {                                     // real elevation (NASA ASTER GDEM), decoded and smoothed at start-up
         vec2 st = vec2(1.0 / 2048.0, 1.0 / 1024.0);
         hE = texture(texture2, uv + vec2(st.x, 0.0)).r; hW = texture(texture2, uv - vec2(st.x, 0.0)).r;
         hN = texture(texture2, uv - vec2(0.0, st.y)).r; hS = texture(texture2, uv + vec2(0.0, st.y)).r;
         kRelief = 26.0 * reliefAmt;
+        // Directional terrain self-shadowing near the terminator
+        if (d > -0.05 && d < 0.45) {
+            float h0 = texture(texture2, uv).r;
+            vec2 sunUv = vec2(dot(sunDir, normalize(Tg * inv)), dot(sunDir, normalize(Bt * inv)));
+            float sunElev = max(d, 0.02);
+            float occ = 0.0;
+            for (int s = 1; s <= 2; s++) {
+                float hs = texture(texture2, uv + sunUv * st * float(s) * 3.0).r;
+                occ = max(occ, (hs - h0) * 6.5 - sunElev * float(s) * 0.7);
+            }
+            reliefShadow = 1.0 - clamp(occ, 0.0, 0.65) * (1.0 - water);
+        }
     } else {                                                   // otherwise the imagery's own brightness stands in for height
         vec2 st = vec2(1.0 / 2600.0, 1.0 / 2600.0);
         hE = dot(texture(texture0, uv + vec2(st.x, 0.0)).rgb, vec3(0.33)); hW = dot(texture(texture0, uv - vec2(st.x, 0.0)).rgb, vec3(0.33));
@@ -67,18 +81,31 @@ void main(){
         kRelief = 5.0;
     }
     vec3 Np = normalize(N - (Tg * inv) * (hE - hW) * kRelief * (1.0 - water) - (Bt * inv) * (hS - hN) * kRelief * (1.0 - water));
-    float diff = max(mix(d, dot(Np, sunDir), 0.85), 0.0);
+    float diff = max(mix(d, dot(Np, sunDir), 0.85), 0.0) * reliefShadow;
+    float eclipseFactor = 0.0;
+    if (eclipseOn > 0.5) {
+        vec3 toM = moonPos - wpos;
+        float dM = length(toM);
+        if (dot(toM, sunDir) > 0.0 && dM > 2.0) {
+            float rM = 1.7374 / dM, rS = 0.00465;
+            float sep = acos(clamp(dot(toM / dM, sunDir), -1.0, 1.0));
+            if (sep < rM + rS) {
+                eclipseFactor = 1.0 - smoothstep(abs(rM - rS), rM + rS, sep);
+            }
+        }
+    }
     float ndvE = max(dot(N, V), 0.0);
     tex = mix(tex, tex * vec3(0.62, 0.80, 1.05), water * 0.55);                                  // deeper, richer ocean
-    vec3 lit = tex * (0.045 + diff * 1.30) * (1.0 - 0.38 * shadow);
-    lit += vec3(0.20, 0.38, 0.75) * pow(1.0 - ndvE, 4.0) * water * (1.0 - cl) * day * 0.55;       // sky reflected at grazing angles
+    vec3 lit = tex * (0.045 + diff * 1.30 * (1.0 - 0.94 * eclipseFactor)) * (1.0 - 0.38 * shadow);
+    lit += tex * vec3(0.18, 0.06, 0.02) * eclipseFactor * day * 0.45;                              // warm totality/penumbra scatter
+    lit += vec3(0.20, 0.38, 0.75) * pow(1.0 - ndvE, 4.0) * water * (1.0 - cl) * day * (1.0 - 0.85 * eclipseFactor) * 0.55;       // sky reflected at grazing angles
     vec3 H = normalize(sunDir + V);
     vec3 q1 = sp * 320.0, q2 = sp * 1100.0;
     vec3 wv = 0.65 * (vec3(noise(q1 + vec3(tm * 0.5, 0.0, 0.0)), noise(q1 + vec3(7.7, tm * 0.45, 0.0)), noise(q1 + vec3(3.1, 0.0, tm * 0.4))) - 0.5)
             + 0.35 * (vec3(noise(q2 + vec3(tm * 0.9, 0.0, 0.0)), noise(q2 + vec3(5.3, tm * 0.8, 0.0)), noise(q2 + vec3(1.9, 0.0, tm * 0.7))) - 0.5);
     vec3 Nw = normalize(N + wv * 0.05);                                                           // wave facets break the sun glint into sparkles
     float glint = (pow(max(dot(Nw, H), 0.0), 220.0) * 0.9 + pow(max(dot(N, H), 0.0), 28.0) * 0.10) * specAmt * water * (1.0 - cl);
-    lit += vec3(1.0, 0.93, 0.80) * glint * 0.85 * day;
+    lit += vec3(1.0, 0.93, 0.80) * glint * 0.85 * day * (1.0 - eclipseFactor);
     float ll = dot(texture(texture1, uv).rgb, vec3(0.30, 0.59, 0.11));
     ll *= 0.86 + 0.28 * noise(sp * 420.0 + vec3(tm * 1.5));
     if (dNight > 0.01) {                                               // magnified city lights break up into individual points instead of blocky blobs
@@ -168,14 +195,102 @@ void main(){
 
 inline const char* FS_MOON = R"(#version 330
 in vec2 uv; in vec3 nrm; in vec3 wpos;
-uniform vec3 sunDir;
+uniform vec3 sunDir; uniform vec3 earthPos; uniform float earthR;
 out vec4 finalColor;
+float hash(vec3 p){ p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float noise(vec3 x){
+    vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm(vec3 p){ float a = 0.5, s = 0.0; for (int i = 0; i < 4; i++) { s += a * noise(p); p = p * 2.07 + vec3(1.7, 9.2, 3.1); a *= 0.5; } return s; }
+float craterLayer(vec3 p, float scale){
+    vec3 q = p * scale;
+    vec3 cell = floor(q), f = fract(q);
+    float dMin = 1.0;
+    for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        vec3 g = vec3(float(x), float(y), float(z));
+        vec3 o = vec3(hash(cell + g), hash(cell + g + 17.3), hash(cell + g + 31.7));
+        float d = length(g + o * 0.75 - f);
+        dMin = min(dMin, d);
+    }
+    float bowl = smoothstep(0.0, 0.42, dMin);
+    float rim = exp(-pow((dMin - 0.42) * 8.5, 2.0)) * 0.35;
+    return (bowl - 0.6) * 0.5 + rim;
+}
 void main(){
     vec3 N = normalize(nrm);
-    float d = max(dot(N, sunDir), 0.0);
-    float m = 0.5 + 0.5 * sin(uv.x * 23.0) * sin(uv.y * 13.0 + 1.3) * sin(uv.x * 7.0 + uv.y * 5.0);
-    vec3 base = mix(vec3(0.40), vec3(0.66, 0.63, 0.60), m);
-    finalColor = vec4(base * (0.015 + d * 1.25), 1.0);
+    float lon = (uv.x - 0.5) * 6.2831853, lat = (0.5 - uv.y) * 3.1415927;
+    vec3 sp = vec3(cos(lat) * cos(lon), sin(lat), -cos(lat) * sin(lon));
+    float maria = smoothstep(0.46, 0.64, fbm(sp * 2.4 + vec3(2.1, 0.7, 4.3)));
+    float detail = fbm(sp * 14.0);
+    float cr = craterLayer(sp, 4.5) * 0.6 + craterLayer(sp, 12.0) * 0.4;
+    vec3 T = normalize(cross(abs(N.y) < 0.9 ? vec3(0,1,0) : vec3(1,0,0), N));
+    vec3 B = cross(N, T);
+    float crX = craterLayer(sp + T * 0.015, 4.5) * 0.6 + craterLayer(sp + T * 0.015, 12.0) * 0.4;
+    float crY = craterLayer(sp + B * 0.015, 4.5) * 0.6 + craterLayer(sp + B * 0.015, 12.0) * 0.4;
+    vec3 Np = normalize(N - T * (crX - cr) * 1.8 - B * (crY - cr) * 1.8);
+    float d = max(dot(Np, sunDir), 0.0);
+    vec3 base = mix(vec3(0.68, 0.66, 0.63), vec3(0.26, 0.27, 0.30), maria) * (0.78 + 0.38 * detail);
+    base *= (0.90 + 0.25 * cr);
+    // Lunar eclipse: check if wpos is inside Earth's shadow cone
+    float eclipse = 0.0;
+    vec3 toE = earthPos - wpos;
+    float proj = dot(toE, sunDir);
+    if (proj > 0.0) {
+        float perp = length(toE - sunDir * proj);
+        float umbraR = max(0.5, earthR * 0.98 - proj * 0.00465);
+        float penR = earthR * 1.04 + proj * 0.00465;
+        eclipse = 1.0 - smoothstep(umbraR, penR, perp);
+    }
+    // Earthshine on the night side (cool blue-grey glow from sunlit Earth)
+    vec3 earthDir = normalize(earthPos - wpos);
+    float earthLit = max(dot(N, earthDir), 0.0) * clamp(0.5 - 0.5 * dot(earthDir, sunDir), 0.05, 1.0);
+    vec3 col = base * (d * 1.25 * (1.0 - 0.94 * eclipse));
+    col += base * vec3(0.45, 0.11, 0.03) * eclipse * max(dot(N, sunDir), 0.0) * 0.65;  // Blood-Moon copper glow
+    col += base * vec3(0.14, 0.19, 0.28) * earthLit * 0.09 * (1.0 - 0.7 * eclipse);
+    finalColor = vec4(col, 1.0);
+})";
+
+// Physically based twilight/day/night sky dome shader for Mode::Sky (horizontal E, N, U frame)
+inline const char* FS_SKY = R"(#version 330
+uniform vec3 camFwd; uniform vec3 camRight; uniform vec3 camUp; uniform vec2 tanHalf; uniform vec2 res;
+uniform vec3 sunDir; uniform float skyExposure;
+out vec4 finalColor;
+void main(){
+    vec2 uv = gl_FragCoord.xy / res;
+    vec3 rd = normalize(camFwd + (uv.x - 0.5) * 2.0 * tanHalf.x * camRight + (uv.y - 0.5) * 2.0 * tanHalf.y * camUp);
+    float elev = rd.z;
+    if (elev < -0.02) { finalColor = vec4(0.02, 0.025, 0.035, 1.0); return; }
+    float sunElev = sunDir.z;
+    float day = smoothstep(-0.14, 0.22, sunElev);
+    float twi = exp(-pow((sunElev + 0.04) / 0.10, 2.0));
+    float mu = dot(rd, sunDir);
+    float zen = clamp(elev, 0.0, 1.0);
+    // Rayleigh sky gradient + Mie forward sun glow + Belt of Venus anti-solar twilight arch
+    vec3 nightZen = vec3(0.006, 0.012, 0.032), nightHor = vec3(0.025, 0.040, 0.085);
+    vec3 dayZen = vec3(0.09, 0.28, 0.68), dayHor = vec3(0.45, 0.68, 0.92);
+    vec3 col = mix(mix(nightHor, nightZen, pow(zen, 0.45)), mix(dayHor, dayZen, pow(zen, 0.55)), day);
+    // Twilight warm band toward sun and pink Belt of Venus opposite sun
+    float sunSide = smoothstep(-0.3, 0.9, mu);
+    float horBand = exp(-max(elev, 0.0) * 6.5);
+    col += vec3(0.95, 0.38, 0.12) * twi * horBand * sunSide * 0.75;
+    col += vec3(0.55, 0.22, 0.42) * twi * exp(-pow((elev - 0.06) / 0.09, 2.0)) * (1.0 - sunSide) * 0.45;
+    // Mie solar aureole
+    float mie = pow(max(mu, 0.0), 16.0) * 0.35 + pow(max(mu, 0.0), 180.0) * 0.85;
+    col += mix(vec3(1.0, 0.55, 0.25), vec3(1.0, 0.95, 0.85), day) * mie * smoothstep(-0.12, 0.08, sunElev);
+    finalColor = vec4(col * skyExposure, 1.0);
+})";
+
+// Long-exposure astrophotography trail accumulation shader
+inline const char* FS_TRAIL_BLEND = R"(#version 330
+in vec2 fragTexCoord;
+uniform sampler2D texture0; uniform sampler2D prevTex; uniform float decay;
+out vec4 finalColor;
+void main(){
+    vec3 cur = texture(texture0, fragTexCoord).rgb;
+    vec3 prev = texture(prevTex, fragTexCoord).rgb * decay;
+    finalColor = vec4(max(cur, prev), 1.0);
 })";
 
 inline const char* VS2D = R"(#version 330
@@ -481,6 +596,7 @@ void main(){
 inline const char* FS_CIRRUS = R"(#version 330
 in vec2 uv; in vec3 nrm; in vec3 wpos;
 uniform vec3 sunDir; uniform vec3 viewPos; uniform float cloudT;
+uniform vec3 moonPos; uniform float eclipseOn;
 out vec4 finalColor;
 float hash(vec3 p){ p = fract(p * 0.3183099 + vec3(0.1, 0.2, 0.3)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
 float noise(vec3 x){
@@ -499,9 +615,36 @@ void main(){
     if (a < 0.01) discard;
     float d = dot(N, sunDir);
     float day = smoothstep(-0.10, 0.30, d);
+    float eclipseFactor = 0.0;
+    if (eclipseOn > 0.5) {
+        vec3 toM = moonPos - wpos;
+        float dM = length(toM);
+        if (dot(toM, sunDir) > 0.0 && dM > 2.0) {
+            float rM = 1.7374 / dM, rS = 0.00465;
+            float sep = acos(clamp(dot(toM / dM, sunDir), -1.0, 1.0));
+            if (sep < rM + rS) eclipseFactor = 1.0 - smoothstep(abs(rM - rS), rM + rS, sep);
+        }
+    }
     vec3 warm = mix(vec3(1.0, 0.58, 0.40), vec3(1.0), smoothstep(0.02, 0.40, d));
-    vec3 col = mix(vec3(0.03, 0.04, 0.07), vec3(0.85 + 0.3 * max(d, 0.0)) * warm, day);
+    vec3 col = mix(vec3(0.03, 0.04, 0.07), vec3(0.85 + 0.3 * max(d, 0.0)) * warm * (1.0 - 0.90 * eclipseFactor), day);
     float ndv = max(dot(N, V), 0.0);
     a *= (0.35 + 0.65 * day) * (0.7 + 0.6 * (1.0 - ndv));
     finalColor = vec4(col, a);
+})";
+
+// 3D curved slippy-map tile shader for seamless Globe-to-street zoom
+inline const char* FS_GLOBE_TILE = R"(#version 330
+in vec2 uv; in vec3 nrm; in vec3 wpos;
+uniform sampler2D texture0; uniform vec3 sunDir; uniform float tileAlpha; uniform float darkMode;
+out vec4 finalColor;
+void main(){
+    vec3 tex = texture(texture0, uv).rgb;
+    if (darkMode > 0.5) {
+        float l = dot(tex, vec3(0.299, 0.587, 0.114));
+        tex = mix(vec3(0.06, 0.08, 0.12), vec3(0.18, 0.24, 0.32), l);
+    }
+    float d = dot(normalize(nrm), sunDir);
+    float day = smoothstep(-0.15, 0.25, d);
+    float shade = mix(0.22, 0.98 * max(d, 0.12) + 0.18, day);
+    finalColor = vec4(tex * shade, tileAlpha);
 })";
