@@ -1508,11 +1508,10 @@ int main(int argc, char** argv) {
                 atT(43.5, [&]() { overlaysOpen = false; setOverlay(ov::NEO, false); decayOn = false; fences.zones.clear(); saveFences(); });
             }
             if (scenario == "cine2") { atT(0.5, [&]() { opts.showHints = false; cineStartTour(1); }); shotT(5.0, "d_sun"); shotT(20.0, "d_mars"); shotT(33.0, "d_jup"); atT(36.0, [&]() { cineStop(); }); }
-            if (scenario == "earth") {  // sun glint, terminator limb, full disc
-                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); selected = -1; follow = false; paused = true; opts.fx = 1; simTime = utcToUnix(2026, 12, 17, 12, 0, 0); });
-                atT(1.5, [&]() { faceGlobeTowards(-23.0, 0.0); pitch = 0.0f; dist = distGoal = 8.5f; }); shotT(7.0, "e1");
-                atT(7.2, [&]() { faceGlobeTowards(10.0, 80.0); dist = distGoal = 13.0f; }); shotT(12.5, "e2");
-                atT(12.7, [&]() { faceGlobeTowards(15.0, 20.0); dist = distGoal = 24.0f; }); shotT(18.0, "e3");
+            if (scenario == "earth") {  // satellites lit and in shadow
+                atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Globe); selected = -1; follow = false; paused = true; opts.fx = 1; simTime = utcToUnix(2026, 12, 17, 15, 0, 0); });
+                atT(1.5, [&]() { faceGlobeTowards(20.0, 30.0); pitch = 0.2f; dist = distGoal = 16.0f; selected = -1; }); shotT(7.0, "e1");
+                atT(7.2, [&]() { faceGlobeTowards(10.0, 110.0); dist = distGoal = 20.0f; selected = -1; }); shotT(12.5, "e2");
             }
             if (scenario == "bodies") {  // the shaded Sun and planets in the solar-system view
                 atT(0.5, [&]() { opts.showHints = false; setMode(Mode::Solar); opts.showMissions = false; paused = true; opts.fx = 1; timeScale = 1.0; selBody = BODY_SUN; followBody = true; focus(BODY_SUN); solarCam.goal = 0.05; });
@@ -2032,6 +2031,10 @@ int main(int argc, char** argv) {
                     const bool front = Vector3DotProduct(Vector3Subtract(entities[i].pos, cam.position), fwd) > 0.0f;
                     vis[i] = !hide && front && !occludedByBody(cam.position, entities[i].pos, earthR);
                     screenPositions[i] = projectToScreen(entities[i].pos);
+                    if (mode == Mode::Globe && vis[i]) {  // satellites in Earth's shadow go dark
+                        const Vector3& q = entities[i].pos;
+                        skyLit[i] = sunlit(Vec3d{ q.x / kSceneUnitsPerKm, -q.z / kSceneUnitsPerKm, q.y / kSceneUnitsPerKm }, sunDirection, earth.radiusKm) ? 1 : 0;
+                    }
                 }
             }
             if (pickOk) {
@@ -3801,7 +3804,7 @@ int main(int argc, char** argv) {
             rlSetTexture(0);
             for (size_t i = 0; i < entities.size(); ++i) {  // raw quads: far cheaper than 15,000 DrawRectangle calls
                 if (!vis[i] || !entities[i].dot) continue;
-                const Color dc = (mode == Mode::Sky && !skyLit[i]) ? Fade(entities[i].color, 0.22f) : entities[i].color;
+                const Color dc = (mode == Mode::Sky && !skyLit[i]) ? Fade(entities[i].color, 0.22f) : (mode == Mode::Globe && !skyLit[i]) ? Fade(entities[i].color, 0.26f) : entities[i].color;
                 const float dx = (float)(int)screenPositions[i].x - 1.0f, dy = (float)(int)screenPositions[i].y - 1.0f;
                 rlCheckRenderBatchLimit(4);
                 rlBegin(RL_QUADS);
